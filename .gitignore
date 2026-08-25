@@ -1,0 +1,8 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+results/
+output/
+install.log
+*.log
