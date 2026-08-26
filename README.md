@@ -15,8 +15,7 @@
 ---
 
 ## Özellikler
-
-- 🔎 **Aşamalı pipeline** — 7 aşamalı recon → tarama akışı, tekil aşama çalıştırma ve `--resume` desteği
+ 
 - 🌐 **Subdomain enumeration** — subfinder, amass, assetfinder, sublist3r, dnsx
 - ✅ **Host doğrulama** — httpx ile canlı host tespiti
 - 🕸️ **URL keşfi** — katana, gau, waybackurls, hakrawler
