@@ -8,7 +8,7 @@
 
 # OneAttack
 
-**OneAttack**, bug bounty ve yetkili sızma testleri için tasarlanmış, tek komutla çalışan otomatik recon ve zafiyet tarama framework'üdür. Subdomain keşfinden URL toplamaya, XSS testinden Nuclei zafiyet taramasına kadar tüm süreci aşamalı (staged) bir pipeline halinde yürütür ve JSON/HTML/Markdown formatında rapor üretir.
+**OneAttack**, bug bounty ve yetkili sızma testleri için tasarlanmış, tek komutla çalışan otomatik recon ve zafiyet tarama framework'üdür. Subdomain keşfinden URL toplamaya, XSS testinden Nuclei zafiyet taramasına kadar tüm süreci aşamalı (staged) bir pipeline halinde yürütür ve JSON/HTML/Markdown/XML formatında rapor üretir.
 
 > ⚠️ **Yasal Uyarı:** Bu araç yalnızca **açık yazılı izniniz olan** sistemlerde ve yetkili bug bounty programlarında kullanılmalıdır. İzinsiz tarama yapmak birçok ülkede suçtur. Sorumluluk tamamen kullanıcıya aittir.
 
@@ -23,7 +23,7 @@
 - 💥 **XSS testi** — Dalfox ile katmanlı (tiered) test, blind XSS callback desteği
 - 🛡️ **Zafiyet taraması** — Nuclei (severity filtresi ve özel template desteği)
 - ☁️ **Cloudflare dostu HTTP** — `curl_cffi` ile tarayıcı taklidi (browser impersonation)
-- 📊 **Raporlama** — JSON, HTML ve Markdown çıktı ([report_builder.py](report_builder.py))
+- 📊 **Raporlama** — JSON, HTML, Markdown ve XML çıktı ([report_builder.py](report_builder.py))
 - 🔔 **Bildirimler** — Slack / Discord / Telegram webhook desteği
 
 ## Gereksinimler
@@ -78,6 +78,16 @@ Kurulumdan sonra üretilen wrapper ile:
 ./oneattack -u https://ornek.com/path --single https://api.ornek.com
 ./oneattack -U urls.txt
 
+# IP adresi hedefi (subdomain aşaması atlanır, IP doğrudan taranır)
+./oneattack -d 203.0.113.10
+./oneattack -d 203.0.113.0/24        # CIDR bloğu
+
+# Birden fazla hedef (domain ve/veya IP karışık) — her biri sırayla taranır
+./oneattack -t ornek.com 203.0.113.10 baska.com 198.51.100.0/24
+
+# Dosyadan hedef listesi (nmap -iL tarzı; satır başına domain/IP/CIDR)
+./oneattack -iL hedefler.txt
+
 # Nuclei ve XSS'i otomatik çalıştır
 ./oneattack -d ornek.com --auto-nuclei --auto-xss
 
@@ -92,7 +102,9 @@ Kurulumdan sonra üretilen wrapper ile:
 
 | Argüman | Açıklama |
 |---|---|
-| `-d, --domain` | Hedef alan adı |
+| `-d, --domain` | Hedef alan adı veya IP/CIDR |
+| `-t, --targets` | Birden fazla hedef (domain / IP / CIDR); her biri sırayla taranır |
+| `-iL, --target-list` | Hedef listesi dosyası (nmap tarzı; satır başına domain/IP/CIDR) |
 | `-u, --url` | Bir veya daha fazla hedef URL |
 | `-U, --url-file` | URL listesi dosyası |
 | `--single` | Tek hedef URL |
@@ -127,7 +139,12 @@ API anahtarlarınızı `providers:` bölümüne, bildirim webhook'larınızı `n
 
 ## Çıktılar
 
-Sonuçlar `results/` (veya config'teki `output.directory`) altına zaman damgalı olarak JSON, HTML ve Markdown formatında yazılır.
+Sonuçlar `output/` altına hedef ve zaman damgasıyla adlandırılmış klasörlerde yazılır. Üretilen rapor formatları [config.yaml](config.yaml) `output.format` listesiyle belirlenir (varsayılan: `json`, `html`, `markdown`, `xml`):
+
+- `SUMMARY.json` — yapılandırılmış özet (JSON)
+- `report.html` / `oneattack_full_report.html` — etkileşimli HTML rapor
+- `report.md` — Markdown rapor (özet + bulgu/host/subdomain tabloları)
+- `report.xml` — makine-okunur XML rapor
 
 ## Lisans
 

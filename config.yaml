@@ -41,7 +41,7 @@ nuclei:
   exclude_tags: []
 
 output:
-  format: ["json", "html", "markdown"]
+  format: ["json", "html", "markdown", "xml"]
   directory: "results"
   timestamp: true
   colors: true

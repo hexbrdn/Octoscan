@@ -2247,6 +2247,186 @@ def build_report(scan_dir, target: str, summary: dict = None) -> Path:
 build_full_report = build_report
 
 
+# ── Markdown report ────────────────────────────────────────────────────────────
+def _md_cell(s) -> str:
+    """Markdown tablo hücresi için | ve yeni satırları kaçır."""
+    return str(s if s is not None else "").replace("|", "\\|").replace("\n", " ").strip()
+
+def build_markdown_report(scan_dir, target: str, summary: dict = None) -> Path:
+    scan_dir = Path(scan_dir)
+    ts       = datetime.now().strftime("%Y-%m-%d %H:%M")
+    oneattack = _parse_oneattack(scan_dir)
+    subs   = _parse_subdomains(scan_dir)
+    alive  = _parse_alive(scan_dir)
+    urls   = _parse_url_categories(scan_dir)
+    nuclei = _parse_nuclei(scan_dir)
+    xss    = _parse_xss(scan_dir)
+
+    L = []
+    L.append(f"# OneAttack Raporu — {target}")
+    L.append("")
+    L.append(f"- **Hedef:** {target}")
+    L.append(f"- **Tarih:** {ts}")
+    L.append(f"- **Çıktı dizini:** `{scan_dir}`")
+    L.append("")
+
+    # Özet
+    sev = nuclei["by_severity"]
+    L.append("## Özet")
+    L.append("")
+    L.append("| Metrik | Değer |")
+    L.append("|---|---|")
+    L.append(f"| Subdomain | {len(subs['all']):,} |")
+    L.append(f"| Canlı host | {len(alive):,} |")
+    L.append(f"| Toplam URL | {len(urls.get('_all', [])):,} |")
+    L.append(f"| Parametreli URL | {len(urls.get('params', [])):,} |")
+    L.append(f"| XSS bulgu | {len(xss['all']):,} |")
+    L.append(f"| Nuclei bulgu | {len(nuclei['all']):,} "
+             f"(C:{len(sev['critical'])} H:{len(sev['high'])} M:{len(sev['medium'])} "
+             f"L:{len(sev['low'])} I:{len(sev['info'])}) |")
+    L.append("")
+
+    # Nuclei bulguları
+    L.append("## Nuclei Bulguları")
+    L.append("")
+    if nuclei["all"]:
+        L.append("| Severity | İsim | Host / URL | CVE | Template |")
+        L.append("|---|---|---|---|---|")
+        order = ["critical", "high", "medium", "low", "info", "other"]
+        for s in order:
+            for r in sev.get(s, []):
+                loc = r.get("url") or r.get("host") or ""
+                L.append(f"| {_md_cell(s.upper())} | {_md_cell(r.get('name'))} | "
+                         f"{_md_cell(loc)} | {_md_cell(r.get('cve'))} | {_md_cell(r.get('template'))} |")
+    else:
+        L.append("_Bulgu yok._")
+    L.append("")
+
+    # XSS bulguları
+    L.append("## XSS Bulguları (Dalfox)")
+    L.append("")
+    if xss.get("poc_urls"):
+        L.append("| # | PoC URL |")
+        L.append("|---|---|")
+        for i, item in enumerate(xss["poc_urls"], 1):
+            L.append(f"| {i} | {_md_cell(item.get('url'))} |")
+    elif xss["all"]:
+        L.append("```")
+        L.extend(xss["all"][:200])
+        L.append("```")
+    else:
+        L.append("_Bulgu yok._")
+    L.append("")
+
+    # Canlı hostlar
+    L.append("## Canlı Hostlar")
+    L.append("")
+    if alive:
+        L.append("| URL | Durum | Başlık | IP | Teknoloji |")
+        L.append("|---|---|---|---|---|")
+        for h in alive[:500]:
+            L.append(f"| {_md_cell(h.get('url'))} | {_md_cell(h.get('status'))} | "
+                     f"{_md_cell(h.get('title'))} | {_md_cell(h.get('ip'))} | {_md_cell(h.get('tech'))} |")
+        if len(alive) > 500:
+            L.append("")
+            L.append(f"_… ve {len(alive) - 500:,} host daha (tam liste `03_alive/` altında)._")
+    else:
+        L.append("_Canlı host yok._")
+    L.append("")
+
+    # Subdomainler
+    L.append("## Subdomainler")
+    L.append("")
+    if subs["all"]:
+        L.append(f"Toplam **{len(subs['all']):,}** subdomain:")
+        L.append("")
+        L.append("```")
+        L.extend(subs["all"][:1000])
+        if len(subs["all"]) > 1000:
+            L.append(f"... ve {len(subs['all']) - 1000:,} tane daha")
+        L.append("```")
+    else:
+        L.append("_Subdomain yok (ör. IP/CIDR hedefi)._")
+    L.append("")
+
+    L.append("---")
+    L.append("_OneAttack · Yalnızca yetkili hedeflerde kullanın._")
+
+    out = scan_dir / "report.md"
+    out.write_text("\n".join(L), encoding="utf-8")
+    return out
+
+
+# ── XML report ─────────────────────────────────────────────────────────────────
+def build_xml_report(scan_dir, target: str, summary: dict = None) -> Path:
+    import xml.etree.ElementTree as ET
+    scan_dir = Path(scan_dir)
+    ts       = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    oneattack = _parse_oneattack(scan_dir)
+    subs   = _parse_subdomains(scan_dir)
+    alive  = _parse_alive(scan_dir)
+    urls   = _parse_url_categories(scan_dir)
+    nuclei = _parse_nuclei(scan_dir)
+    xss    = _parse_xss(scan_dir)
+
+    def _clean(s):
+        # XML 1.0 geçersiz kontrol karakterlerini temizle
+        return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(s if s is not None else ""))
+
+    root = ET.Element("oneattack", attrib={"target": _clean(target), "generated": ts})
+
+    sev = nuclei["by_severity"]
+    summ = ET.SubElement(root, "summary")
+    for k, v in [
+        ("subdomains", len(subs["all"])), ("alive_hosts", len(alive)),
+        ("urls", len(urls.get("_all", []))), ("params", len(urls.get("params", []))),
+        ("xss_findings", len(xss["all"])), ("nuclei_findings", len(nuclei["all"])),
+        ("nuclei_critical", len(sev["critical"])), ("nuclei_high", len(sev["high"])),
+        ("nuclei_medium", len(sev["medium"])), ("nuclei_low", len(sev["low"])),
+        ("nuclei_info", len(sev["info"])),
+    ]:
+        ET.SubElement(summ, k).text = str(v)
+
+    # Nuclei
+    n_el = ET.SubElement(root, "nuclei_findings", attrib={"count": str(len(nuclei["all"]))})
+    for r in nuclei["all"]:
+        f = ET.SubElement(n_el, "finding", attrib={"severity": _clean(r.get("severity", ""))})
+        for tag in ("name", "template", "host", "url", "cve", "cvss", "tags"):
+            ET.SubElement(f, tag).text = _clean(r.get(tag, ""))
+
+    # XSS
+    x_el = ET.SubElement(root, "xss_findings", attrib={"count": str(len(xss["all"]))})
+    if xss.get("poc_urls"):
+        for item in xss["poc_urls"]:
+            e = ET.SubElement(x_el, "finding", attrib={"type": "poc"})
+            ET.SubElement(e, "url").text = _clean(item.get("url", ""))
+            ET.SubElement(e, "raw").text = _clean(item.get("raw", ""))
+    else:
+        for line in xss["all"]:
+            ET.SubElement(x_el, "finding").text = _clean(line)
+
+    # Alive hosts
+    a_el = ET.SubElement(root, "alive_hosts", attrib={"count": str(len(alive))})
+    for h in alive:
+        e = ET.SubElement(a_el, "host")
+        for tag in ("url", "status", "title", "ip", "tech", "server", "size"):
+            ET.SubElement(e, tag).text = _clean(h.get(tag, ""))
+
+    # Subdomains
+    s_el = ET.SubElement(root, "subdomains", attrib={"count": str(len(subs["all"]))})
+    for sd in subs["all"]:
+        ET.SubElement(s_el, "subdomain").text = _clean(sd)
+
+    tree = ET.ElementTree(root)
+    try:
+        ET.indent(tree, space="  ")  # Python 3.9+
+    except Exception:
+        pass
+    out = scan_dir / "report.xml"
+    tree.write(out, encoding="utf-8", xml_declaration=True)
+    return out
+
+
 def open_in_browser(path):
     import subprocess, sys, os
     path = Path(path).resolve()

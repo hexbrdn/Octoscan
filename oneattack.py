@@ -2,6 +2,13 @@
 
 import atexit, os, sys, re, json, yaml, time, logging, argparse, html, sqlite3, random
 import subprocess, shutil, threading, signal
+# Konsol çıktısını UTF-8'e sabitle (Windows cp1254 vb. kod sayfalarında banner/kutu
+# karakterlerinin UnicodeEncodeError vermesini önler). Linux'ta zaten no-op olur.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+    except Exception:
+        pass
 from pathlib import Path
 from datetime import datetime
 from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
@@ -59,6 +66,27 @@ BASE_DIR = Path(__file__).parent
 CFG_FILE = BASE_DIR / "config.yaml"
 VENV_PY  = BASE_DIR / ".venv" / "bin" / "python3"
 ANSI_RE  = re.compile(r"\x1b\[[0-9;]*m")
+
+_TS_RE = re.compile(r"^(?P<name>.+)_(?P<ts>\d{8}_\d{6})$")
+
+def _find_latest_output(safe_name: str):
+    """BASE_DIR/output altında '{safe_name}_YYYYMMDD_HHMMSS' kalıbına uyan en son
+    (zaman damgası en büyük) klasörü döndürür; yoksa None. --resume için kullanılır."""
+    out_root = BASE_DIR / "output"
+    if not out_root.is_dir():
+        return None
+    best = None
+    best_ts = ""
+    for p in out_root.iterdir():
+        if not p.is_dir():
+            continue
+        m = _TS_RE.match(p.name)
+        if not m or m.group("name") != safe_name:
+            continue
+        ts = m.group("ts")
+        if ts > best_ts:
+            best_ts, best = ts, p
+    return best
 
 def strip_ansi(s: str) -> str:
     return ANSI_RE.sub("", s or "")
@@ -369,6 +397,56 @@ def _extract_domain_from_any(s: str) -> str:
         pass
     m = re.search(r"([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,63}", s)
     return re.sub(r"^[*]\.", "", m.group(0)) if m else ""
+
+def _is_ip_target(s: str) -> bool:
+    """IPv4, IPv6 veya CIDR bloğu mu? (host adı bir URL içinden gelebilir)"""
+    import ipaddress
+    s = (s or "").strip()
+    if not s:
+        return False
+    # URL ise host kısmını çıkar
+    host = _extract_domain_from_any(s) or s
+    host = host.strip().strip("[]")
+    for candidate in (host, s):
+        candidate = candidate.strip().strip("[]")
+        try:
+            ipaddress.ip_address(candidate)
+            return True
+        except ValueError:
+            pass
+        try:
+            ipaddress.ip_network(candidate, strict=False)
+            if "/" in candidate:
+                return True
+        except ValueError:
+            pass
+    return False
+
+def _expand_targets(raw_list, target_file=None):
+    """Domain/IP/CIDR karışık listeyi (ve nmap tarzı -iL dosyasını) tek listede
+    normalize eder, yorum/boş satırları atar, tekilleştirir."""
+    out = []
+    def _add(item):
+        item = (item or "").strip()
+        if not item or item.startswith("#"):
+            return
+        out.append(item)
+    for it in (raw_list or []):
+        _add(it)
+    if target_file:
+        tf = Path(target_file)
+        if not tf.exists():
+            err(f"--target-list not found: {tf}"); sys.exit(1)
+        for ln in tf.read_text(errors="replace").splitlines():
+            # Satır içi/başı yorumları ayıkla (# sonrası atılır), sonra
+            # nmap -iL tarzı virgül/boşlukla ayrılmış girdileri böl.
+            ln = ln.split("#", 1)[0].strip()
+            if not ln:
+                continue
+            for piece in re.split(r"[,\s]+", ln):
+                _add(piece)
+    # tekilleştir (sıra korunur)
+    return list(dict.fromkeys(out))
 
 # ── v6.5: WAF bypass header strategies (genişletildi) ─────────────────────────
 _UA_POOL = [
@@ -922,10 +1000,22 @@ class OneAttackPipeline:
     def __init__(self, target, cfg, resume=False, auto_nuclei=False, auto_xss=False,
                  url_targets=None):
         self.target      = target.strip()
+        self.is_ip       = _is_ip_target(self.target)
         self.cfg         = cfg
         self.ts          = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.out         = BASE_DIR / "output" / f"{self.target}_{self.ts}"
+        # IP/CIDR hedeflerde dosya adı için '/' ve ':' güvenli hale getirilir
+        _safe_name       = re.sub(r"[^0-9A-Za-z._-]", "_", self.target)
         self.resume      = resume
+        # --resume: aynı hedefe ait en son çıktı klasörünü tekrar kullan.
+        prev = _find_latest_output(_safe_name) if resume else None
+        if prev is not None:
+            self.out = prev
+            self.ts  = prev.name[len(_safe_name) + 1:] or self.ts
+            ok(f"Resume: mevcut çıktı klasörü kullanılıyor → {prev.name}")
+        else:
+            if resume:
+                warn(f"Resume istendi ama '{self.target}' için önceki çalışma bulunamadı — yeni klasör oluşturuluyor")
+            self.out = BASE_DIR / "output" / f"{_safe_name}_{self.ts}"
         self.auto_nuclei = auto_nuclei
         self.auto_xss    = auto_xss
         self.url_targets = url_targets or []
@@ -990,6 +1080,10 @@ class OneAttackPipeline:
             pass
 
     def _resolve_ip(self, domain: str) -> str:
+        # Hedef zaten bir IP ise doğrudan kendisini kullan (çözüm gerekmez)
+        if _is_ip_target(domain):
+            host = _extract_domain_from_any(domain) or domain
+            return host.strip().strip("[]")
         for cmd in [
             f"dig +short {domain} | grep -E '^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$' | head -1",
             f"host {domain} | grep 'has address' | head -1 | awk '{{print $NF}}'",
@@ -1109,13 +1203,18 @@ class OneAttackPipeline:
             sub("wafw00f not found")
         if tool_exists("nmap"):
             nmap_target = target_ip if target_ip else tgt
+            # IP/CIDR hedeflerinde daha kapsamlı port taraması yapılır.
+            nmap_ports = "-p-" if self.is_ip else "--top-ports 1000"
             run_cmd(
-                f"nmap -sV -sC --open -T4 --top-ports 1000 {nmap_target} -oN {d}/nmap.txt",
+                f"nmap -sV -sC --open -T4 {nmap_ports} {nmap_target} -oN {d}/nmap.txt",
                 timeout=T["nmap"], log=self.log, label="nmap", retries=1, retry_delay=5
             )
         else:
             sub("nmap not found")
-        if tool_exists("theHarvester"):
+        # theHarvester bir alan adı gerektirir — IP/CIDR hedeflerinde atlanır.
+        if self.is_ip:
+            sub("IP/CIDR target — theHarvester skipped (domain gerektirir)")
+        elif tool_exists("theHarvester"):
             run_cmd(
                 f"theHarvester -d {tgt} -b bing,duckduckgo,crtsh,dnsdumpster,hackertarget -f {d}/theharvester",
                 timeout=T["harvester"], log=self.log, label="theHarvester"
@@ -1137,6 +1236,15 @@ class OneAttackPipeline:
         stage(2, "Subdomain Enumeration")
         d   = self.out / "02_subdomains"
         tgt = self.target
+        # IP/CIDR hedeflerinde subdomain enumeration anlamsızdır — IP'nin
+        # kendisini tek "host" olarak besler ve pipeline'ın devamı IP üzerinde çalışır.
+        if self.is_ip:
+            sub("IP/CIDR target — subdomain enumeration skipped")
+            final = [tgt]
+            n = checkpoint(self._cp("stage2_subdomains"), final, "subdomains")
+            self.summary["stage2"] = {"status": "done", "count": n, "note": "ip_target"}
+            ok(f"IP target seeded as host: {tgt}")
+            return
         if self._cp_ok("stage2_subdomains"):
             n = _count_lines(self._cp("stage2_subdomains"))
             self.summary["stage2"] = {"status": "done", "count": n, "note": "resumed"}
@@ -2557,11 +2665,27 @@ class OneAttackPipeline:
         except Exception as e:
             warn(f"FULL report error: {e}")
 
+        # config output.format — hangi formatların üretileceği (varsayılan: hepsi)
+        fmts_raw = _cfg_get(self.cfg, "output", "format", default=["json", "html", "markdown", "xml"])
+        if isinstance(fmts_raw, str):
+            fmts_raw = [fmts_raw]
+        fmts = {str(f).strip().lower() for f in (fmts_raw or [])}
+        # eş anlamlıları normalize et
+        if "md" in fmts:  fmts.add("markdown")
+        if not fmts:      fmts = {"json", "html", "markdown", "xml"}
+
         report_path = None
         try:
-            from report_builder import build_report
-            report_path = build_report(self.out, self.target, self.summary)
-            ok(f"Report: {report_path}")
+            import report_builder as _rb
+            if "html" in fmts:
+                report_path = _rb.build_report(self.out, self.target, self.summary)
+                ok(f"Report (HTML): {report_path}")
+            if "markdown" in fmts:
+                md_path = _rb.build_markdown_report(self.out, self.target, self.summary)
+                ok(f"Report (Markdown): {md_path}")
+            if "xml" in fmts:
+                xml_path = _rb.build_xml_report(self.out, self.target, self.summary)
+                ok(f"Report (XML): {xml_path}")
         except ImportError:
             warn("report_builder.py not found — using FULL report")
         except Exception as e:
@@ -2705,6 +2829,10 @@ def main():
 
     p = argparse.ArgumentParser(description="OneAttack Bug Bounty Scanner v6.5")
     p.add_argument("-d", "--domain",    required=False, default=None)
+    p.add_argument("-t", "--targets",   nargs="+", dest="targets", metavar="TARGET",
+                   help="Bir veya daha fazla hedef (domain / IP / CIDR). Her biri sırayla taranır.")
+    p.add_argument("-iL", "--target-list", dest="target_list", metavar="FILE",
+                   help="Hedef listesi dosyası (nmap -iL tarzı; satır başına domain/IP/CIDR).")
     p.add_argument("-u", "--url",       nargs="+", dest="urls", metavar="URL")
     p.add_argument("-U", "--url-file",  dest="url_file", metavar="FILE")
     p.add_argument("--single",          dest="single", metavar="TARGET")
@@ -2762,27 +2890,67 @@ def main():
     else:
         stages = args.stages
 
-    domain = args.domain
-    if not domain:
+    # ── Hedef listesi oluştur (domain + -t/--targets + -iL/--target-list) ──────
+    raw_targets = []
+    if args.domain:
+        raw_targets.append(args.domain)
+    if args.targets:
+        raw_targets.extend(args.targets)
+    targets = _expand_targets(raw_targets, target_file=args.target_list)
+
+    # Hiç hedef verilmediyse seed URL'lerden domain otomatik tespit et
+    if not targets:
         if url_targets:
-            domain = _extract_domain_from_any(url_targets[0])
-            if domain:
-                info(f"Domain auto-detected: {domain}")
+            auto = _extract_domain_from_any(url_targets[0])
+            if auto:
+                info(f"Domain auto-detected: {auto}")
+                targets = [auto]
             else:
                 err("Domain could not be detected — use -d"); sys.exit(1)
         else:
-            err("-d / --domain required (or -u/--single with a URL)"); sys.exit(1)
+            err("-d/--domain, -t/--targets veya -iL/--target-list gerekli (ya da -u/--single ile URL)")
+            sys.exit(1)
+
+    # Birden fazla hedef varsa url_targets (seed) tek bir hedefe ait olduğundan
+    # yalnızca tekil hedef modunda uygulanır.
+    multi = len(targets) > 1
+    if multi and url_targets:
+        warn("Çoklu hedef modunda -u/-U/--single seed URL'leri yok sayılır.")
+        url_targets = []
 
     if not args.no_legal:
         legal_warning()
 
-    OneAttackPipeline(
-        domain, cfg,
-        resume=args.resume,
-        auto_nuclei=args.auto_nuclei,
-        auto_xss=args.auto_xss,
-        url_targets=url_targets if url_targets else None,
-    ).run(stages=stages)
+    total = len(targets)
+    if multi:
+        ip_n  = sum(1 for t in targets if _is_ip_target(t))
+        info(f"Toplam {total} hedef sıraya alındı  (IP/CIDR: {ip_n}, domain: {total-ip_n})")
+
+    for idx, tgt in enumerate(targets, 1):
+        if total > 1:
+            kind = "IP/CIDR" if _is_ip_target(tgt) else "domain"
+            print(f"\n{C.CYAN}{C.BOLD}{'━'*60}\n  [{idx}/{total}] TARGET: {tgt}  ({kind})\n{'━'*60}{C.RESET}")
+        try:
+            OneAttackPipeline(
+                tgt, cfg,
+                resume=args.resume,
+                auto_nuclei=args.auto_nuclei,
+                auto_xss=args.auto_xss,
+                url_targets=url_targets if (url_targets and not multi) else None,
+            ).run(stages=stages)
+        except SystemExit:
+            if total > 1:
+                warn(f"Hedef atlandı: {tgt} — sonraki hedefe geçiliyor")
+                continue
+            raise
+        except Exception as e:
+            err(f"Hedef başarısız ({tgt}): {e}")
+            if total > 1:
+                continue
+            raise
+
+    if total > 1:
+        print(f"\n{C.GREEN}{C.BOLD}  ✔ Tüm hedefler tamamlandı ({total}/{total}){C.RESET}")
 
 if __name__ == "__main__":
     main()
