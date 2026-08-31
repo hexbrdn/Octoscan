@@ -2711,8 +2711,21 @@ class OneAttackPipeline:
         xss_cnt = (self.summary.get("stage6") or {}).get("total_findings", 0)
         nuc_cnt = (self.summary.get("stage7") or {}).get("findings", 0)
         nuc_sev = (self.summary.get("stage7") or {}).get("severity_counts", {})
-        if xss_cnt or nuc_cnt:
+        # v6.8: web olmayan IP hedefleri için nmap açık port / servis bulguları
+        port_cnt = svuln_cnt = 0
+        try:
+            import report_builder as _rb
+            _nm = _rb._parse_nmap(self.out)
+            port_cnt  = len(_nm.get("ports", []))
+            svuln_cnt = len(_nm.get("vulns", []))
+        except Exception:
+            pass
+        if xss_cnt or nuc_cnt or port_cnt or svuln_cnt:
             print(f"\n{C.RED}{C.BOLD}  ⚠  FINDINGS SUMMARY{C.RESET}")
+            if port_cnt:
+                print(f"  {C.RED}Open Ports    : {port_cnt}{C.RESET}")
+            if svuln_cnt:
+                print(f"  {C.RED}Service Vulns : {svuln_cnt}  (nmap NSE){C.RESET}")
             if xss_cnt:
                 print(f"  {C.RED}XSS (Dalfox)  : {xss_cnt}{C.RESET}")
             if nuc_cnt:

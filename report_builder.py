@@ -71,6 +71,52 @@ def _parse_oneattack(d: Path) -> dict:
         "probe":     probe,
     }
 
+def _parse_nmap(d: Path) -> dict:
+    """01_oneattack/nmap.txt (nmap -oN normal çıktısı) → yapılandırılmış
+    açık port / servis listesi ve NSE script tabanlı zafiyet göstergeleri.
+
+    Web olmayan IP hedeflerinde bile rapora dolu bulgu üretmek içindir:
+    httpx/nuclei web'e bakar, buradaki veri ise ham port/servis düzeyindedir."""
+    raw = _read(d / "01_oneattack" / "nmap.txt")
+    ports, vulns = [], []
+    if not raw:
+        return {"ports": ports, "vulns": vulns, "raw": raw}
+
+    port_re = re.compile(r'^\s*(\d{1,5})/(tcp|udp)\s+(\S+)\s+(\S+)(?:\s+(.*))?$')
+    cur = None  # o an işlenen portun sözlüğü (NSE script satırlarını iliştirmek için)
+    for ln in raw.splitlines():
+        line = re.sub(r'\x1b\[[0-9;]*m', '', ln).rstrip()
+        m = port_re.match(line)
+        if m:
+            state = m.group(3).lower()
+            if "open" not in state:
+                cur = None
+                continue
+            cur = {
+                "port":    m.group(1),
+                "proto":   m.group(2),
+                "state":   state,
+                "service": (m.group(4) or "").strip(),
+                "version": (m.group(5) or "").strip(),
+            }
+            ports.append(cur)
+            continue
+        # NSE script satırları ("| ...", "|_ ...") — son porta iliştir
+        s = line.strip()
+        if s.startswith("|"):
+            detail = s.lstrip("|_ ").strip()
+            up = detail.upper()
+            if ("VULNERABLE" in up) or re.search(r'CVE-\d{4}-\d+', up):
+                loc = f"{cur['port']}/{cur['proto']}" if cur else "host"
+                cve_m = re.search(r'CVE-\d{4}-\d+', up)
+                vulns.append({
+                    "port":   loc,
+                    "cve":    cve_m.group(0) if cve_m else "",
+                    "detail": detail[:300],
+                })
+    return {"ports": ports, "vulns": vulns, "raw": raw}
+
+
 def _clean_subdomain(line: str) -> str:
     line = re.sub(r'\x1b\[[0-9;]*m', '', line)
     line = re.sub(r'\[\[?[0-9;]*m\]?', '', line)
@@ -426,7 +472,9 @@ def _tabs(items: list, prefix: str) -> str:
 
 
 # ── Section builders ───────────────────────────────────────────────────────────
-def _section_overview(target, ts, oneattack, subs, alive, urls, nuclei, xss, summary, smry_json):
+def _section_overview(target, ts, oneattack, nmap, subs, alive, urls, nuclei, xss, summary, smry_json):
+    port_n  = len(nmap.get("ports", []))
+    svuln_n = len(nmap.get("vulns", []))
     sc_n    = len(subs["all"])
     alive_n = len(alive)
     url_n   = len(urls.get("_all", []))
@@ -441,6 +489,8 @@ def _section_overview(target, ts, oneattack, subs, alive, urls, nuclei, xss, sum
     nuc_important = sum(len(by_sev.get(s, [])) for s in ["critical","high","medium","low"])
 
     stats_html = "".join([
+        _stat(port_n,  "Open Ports",   "blue",   "🔌"),
+        _stat(svuln_n, "Svc Vulns",    "red",    "⚠️"),
         _stat(sc_n,    "Subdomains",   "green",  "🌐"),
         _stat(alive_n, "Alive Hosts",  "blue",   "💻"),
         _stat(url_n,   "URLs Found",   "purple", "🔗"),
@@ -596,6 +646,39 @@ def _section_overview(target, ts, oneattack, subs, alive, urls, nuclei, xss, sum
     </div>
   </div>
 </div>'''
+
+def _section_network(nm):
+    """Açık port / servis tablosu + NSE zafiyet göstergeleri.
+    Web olmayan IP hedefleri için birincil bulgu bölümü."""
+    ports = nm.get("ports", [])
+    vulns = nm.get("vulns", [])
+    if not ports and not vulns:
+        return ""
+
+    body = ""
+    if vulns:
+        vrows = [[v.get("port", ""), v.get("cve", ""), v.get("detail", "")] for v in vulns]
+        body += ('<div class="panel" style="margin-bottom:16px">'
+                 '<div class="panel-header"><span class="panel-icon">⚠️</span>'
+                 f'<h3>Service Vulnerabilities ({len(vulns)})</h3></div>'
+                 f'{_vtable(["Port", "CVE", "Detail"], vrows, "nmapvuln")}</div>')
+
+    if ports:
+        prows = [[
+            f'{p["port"]}/{p["proto"]}',
+            p.get("service", ""),
+            p.get("version", ""),
+        ] for p in ports]
+        body += ('<div class="panel">'
+                 '<div class="panel-header"><span class="panel-icon">🔌</span>'
+                 f'<h3>Open Ports &amp; Services ({len(ports)})</h3></div>'
+                 f'{_vtable(["Port", "Service", "Version"], prows, "nmapports")}</div>')
+
+    return (f'<div id="s-network" class="section"><div class="sec-hdr"><div class="sec-hdr-inner">'
+            f'<div><h2>Network Services</h2>'
+            f'<p class="sec-sub">Nmap ile keşfedilen açık portlar ve servis düzeyi zafiyetler</p>'
+            f'</div></div></div>{body}</div>')
+
 
 def _section_oneattack(oneattack):
     probe = oneattack.get("probe", {})
@@ -2158,6 +2241,7 @@ def build_report(scan_dir, target: str, summary: dict = None) -> Path:
     ts       = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     oneattack    = _parse_oneattack(scan_dir)
+    nmap     = _parse_nmap(scan_dir)
     subs     = _parse_subdomains(scan_dir)
     alive    = _parse_alive(scan_dir)
     urls     = _parse_url_categories(scan_dir)
@@ -2186,6 +2270,7 @@ def build_report(scan_dir, target: str, summary: dict = None) -> Path:
 </div>
 <div class="nav-grp"><div class="nav-lbl">Attack</div>
   {_nav("🔍","Attack","oneattack")}
+  {_nav("🔌","Network Services","network", len(nmap["ports"])) if (nmap["ports"] or nmap["vulns"]) else ""}
   {_nav("🌐","Subdomains","subdomains", len(subs["all"]))}
   {_nav("💻","Alive Hosts","alive", len(alive))}
 </div>
@@ -2205,9 +2290,10 @@ def build_report(scan_dir, target: str, summary: dict = None) -> Path:
 </div>'''
 
     sections = "".join([
-        _section_overview(target, ts, oneattack, subs, alive, urls, nuclei, xss, smry, smry_json),
+        _section_overview(target, ts, oneattack, nmap, subs, alive, urls, nuclei, xss, smry, smry_json),
         _section_threatmap(target, subs, alive, nuclei, xss),
         _section_oneattack(oneattack),
+        _section_network(nmap),
         _section_subdomains(subs),
         _section_alive(alive),
         _section_urls(urls),
@@ -2256,6 +2342,7 @@ def build_markdown_report(scan_dir, target: str, summary: dict = None) -> Path:
     scan_dir = Path(scan_dir)
     ts       = datetime.now().strftime("%Y-%m-%d %H:%M")
     oneattack = _parse_oneattack(scan_dir)
+    nmap   = _parse_nmap(scan_dir)
     subs   = _parse_subdomains(scan_dir)
     alive  = _parse_alive(scan_dir)
     urls   = _parse_url_categories(scan_dir)
@@ -2276,6 +2363,8 @@ def build_markdown_report(scan_dir, target: str, summary: dict = None) -> Path:
     L.append("")
     L.append("| Metrik | Değer |")
     L.append("|---|---|")
+    L.append(f"| Açık port | {len(nmap['ports']):,} |")
+    L.append(f"| Servis zafiyeti | {len(nmap['vulns']):,} |")
     L.append(f"| Subdomain | {len(subs['all']):,} |")
     L.append(f"| Canlı host | {len(alive):,} |")
     L.append(f"| Toplam URL | {len(urls.get('_all', [])):,} |")
@@ -2284,6 +2373,28 @@ def build_markdown_report(scan_dir, target: str, summary: dict = None) -> Path:
     L.append(f"| Nuclei bulgu | {len(nuclei['all']):,} "
              f"(C:{len(sev['critical'])} H:{len(sev['high'])} M:{len(sev['medium'])} "
              f"L:{len(sev['low'])} I:{len(sev['info'])}) |")
+    L.append("")
+
+    # Network servisleri (nmap) — web olmayan IP hedefleri için birincil bulgu
+    L.append("## Network Servisleri (Nmap)")
+    L.append("")
+    if nmap["vulns"]:
+        L.append("### Servis Zafiyetleri")
+        L.append("")
+        L.append("| Port | CVE | Detay |")
+        L.append("|---|---|---|")
+        for v in nmap["vulns"]:
+            L.append(f"| {_md_cell(v.get('port'))} | {_md_cell(v.get('cve'))} | {_md_cell(v.get('detail'))} |")
+        L.append("")
+    if nmap["ports"]:
+        L.append("### Açık Portlar")
+        L.append("")
+        L.append("| Port | Servis | Sürüm |")
+        L.append("|---|---|---|")
+        for p in nmap["ports"]:
+            L.append(f"| {_md_cell(p['port'] + '/' + p['proto'])} | {_md_cell(p.get('service'))} | {_md_cell(p.get('version'))} |")
+    elif not nmap["vulns"]:
+        L.append("_Açık port bulunamadı (nmap çalışmadı ya da tüm portlar kapalı)._")
     L.append("")
 
     # Nuclei bulguları
@@ -2363,6 +2474,7 @@ def build_xml_report(scan_dir, target: str, summary: dict = None) -> Path:
     scan_dir = Path(scan_dir)
     ts       = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     oneattack = _parse_oneattack(scan_dir)
+    nmap   = _parse_nmap(scan_dir)
     subs   = _parse_subdomains(scan_dir)
     alive  = _parse_alive(scan_dir)
     urls   = _parse_url_categories(scan_dir)
@@ -2378,6 +2490,7 @@ def build_xml_report(scan_dir, target: str, summary: dict = None) -> Path:
     sev = nuclei["by_severity"]
     summ = ET.SubElement(root, "summary")
     for k, v in [
+        ("open_ports", len(nmap["ports"])), ("service_vulns", len(nmap["vulns"])),
         ("subdomains", len(subs["all"])), ("alive_hosts", len(alive)),
         ("urls", len(urls.get("_all", []))), ("params", len(urls.get("params", []))),
         ("xss_findings", len(xss["all"])), ("nuclei_findings", len(nuclei["all"])),
@@ -2386,6 +2499,18 @@ def build_xml_report(scan_dir, target: str, summary: dict = None) -> Path:
         ("nuclei_info", len(sev["info"])),
     ]:
         ET.SubElement(summ, k).text = str(v)
+
+    # Network servisleri (nmap) — web olmayan IP hedefleri için birincil bulgu
+    net_el = ET.SubElement(root, "network_services", attrib={"count": str(len(nmap["ports"]))})
+    for p in nmap["ports"]:
+        e = ET.SubElement(net_el, "port", attrib={"proto": _clean(p.get("proto", ""))})
+        for tag in ("port", "state", "service", "version"):
+            ET.SubElement(e, tag).text = _clean(p.get(tag, ""))
+    sv_el = ET.SubElement(root, "service_vulns", attrib={"count": str(len(nmap["vulns"]))})
+    for v in nmap["vulns"]:
+        e = ET.SubElement(sv_el, "vuln")
+        for tag in ("port", "cve", "detail"):
+            ET.SubElement(e, tag).text = _clean(v.get(tag, ""))
 
     # Nuclei
     n_el = ET.SubElement(root, "nuclei_findings", attrib={"count": str(len(nuclei["all"]))})
