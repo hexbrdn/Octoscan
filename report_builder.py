@@ -167,6 +167,74 @@ def _parse_service_enum(d: Path) -> list:
         modules.append({"id": f.stem, "label": label, "file": f.name, "raw": raw})
     return modules
 
+def _parse_deepweb(d: Path) -> dict:
+    """07_deepweb/ çıktıları → nuclei bulguları, ffuf keşifleri, secret taraması
+    ve cloud_enum sonuçlarını yapılandırır. Stage 7 (Deep Web Analysis)."""
+    dd = d / "07_deepweb"
+    out = {"nuclei": [], "nuclei_by_sev": {}, "ffuf": [], "secrets": "", "cloud": ""}
+    if not dd.exists():
+        return out
+
+    # ── nuclei: önce yapılandırılmış jsonl, yoksa düz metin ────────────────────
+    seen = set()
+    jsonl = dd / "nuclei.jsonl"
+    if jsonl.exists():
+        for ln in _read(jsonl).splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                o = json.loads(ln)
+            except Exception:
+                continue
+            info = o.get("info", {}) or {}
+            tid = o.get("template-id") or o.get("templateID") or info.get("name", "?")
+            sev = (info.get("severity") or "info").lower()
+            url = o.get("matched-at") or o.get("host") or o.get("matched") or o.get("url") or ""
+            k = (tid, url)
+            if k in seen:
+                continue
+            seen.add(k)
+            out["nuclei"].append({"template": tid, "severity": sev,
+                                  "name": info.get("name", tid), "url": url})
+    if not out["nuclei"]:
+        raw = _read(dd / "nuclei.txt")
+        # format: [template-id] [protocol] [severity] matched-url [extra]
+        nre = re.compile(r'^\[([^\]]+)\]\s+\[[^\]]+\]\s+\[([^\]]+)\]\s+(\S+)')
+        for ln in (raw or "").splitlines():
+            m = nre.match(re.sub(r'\x1b\[[0-9;]*m', '', ln).strip())
+            if m:
+                tid, sev, url = m.group(1), m.group(2).lower(), m.group(3)
+                if (tid, url) in seen:
+                    continue
+                seen.add((tid, url))
+                out["nuclei"].append({"template": tid, "severity": sev,
+                                      "name": tid, "url": url})
+    _order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4, "unknown": 5}
+    out["nuclei"].sort(key=lambda x: _order.get(x["severity"], 9))
+    for f in out["nuclei"]:
+        out["nuclei_by_sev"].setdefault(f["severity"], []).append(f)
+
+    # ── ffuf: dizin + parametre keşifleri (JSON results) ──────────────────────
+    for jf in sorted(dd.glob("ffuf_*.json")):
+        try:
+            o = json.loads(_read(jf) or "{}")
+        except Exception:
+            continue
+        for r in (o.get("results") or []):
+            url = r.get("url") or ""
+            inp = r.get("input", {}) or {}
+            hit = inp.get("FUZZ", "")
+            out["ffuf"].append({"hit": hit, "url": url,
+                                "status": r.get("status", ""),
+                                "length": r.get("length", ""),
+                                "kind": "param" if "params" in jf.stem else "dir"})
+
+    # ── secrets (trufflehog) + cloud_enum ham çıktıları ───────────────────────
+    out["secrets"] = _read(dd / "secrets.txt") or ""
+    out["cloud"]   = _read(d / "01_oneattack" / "cloud_enum.txt") or ""
+    return out
+
 def _parse_nmap(d: Path) -> dict:
     """01_oneattack/nmap.txt (nmap -oN normal çıktısı) → yapılandırılmış
     açık port / servis listesi ve NSE script tabanlı zafiyet göstergeleri.
@@ -716,6 +784,63 @@ def _section_service_enum(modules):
     return (f'<div id="s-svcenum" class="section"><div class="sec-hdr"><div class="sec-hdr-inner">'
             f'<div><h2>Service Enum</h2>'
             f'<p class="sec-sub">Açık servislere göre çalıştırılan araç çıktıları ({len(modules)} modül)</p>'
+            f'</div></div></div>{body}</div>')
+
+
+def _section_deepweb(dw):
+    """Stage 7 — nuclei bulguları, ffuf keşifleri, secret ve cloud sonuçları."""
+    nuclei = dw.get("nuclei", [])
+    ffuf   = dw.get("ffuf", [])
+    secrets = dw.get("secrets", "")
+    cloud   = dw.get("cloud", "")
+    if not (nuclei or ffuf or secrets.strip() or cloud.strip()):
+        return ""
+
+    body = ""
+
+    # nuclei — severity istatistikleri + tablo
+    if nuclei:
+        by = dw.get("nuclei_by_sev", {})
+        sev_meta = [("critical", "red", "🔴"), ("high", "orange", "🟠"),
+                    ("medium", "yellow", "🟡"), ("low", "blue", "🔵"), ("info", "gray", "⚪")]
+        stats = "".join(_stat(len(by.get(s, [])), s.upper(), c, i)
+                        for s, c, i in sev_meta if by.get(s))
+        rows = [[f["severity"].upper(), f["template"], f.get("name", ""), f["url"]] for f in nuclei]
+        body += ('<div class="panel" style="margin-bottom:16px">'
+                 '<div class="panel-header"><span class="panel-icon">🧬</span>'
+                 f'<h3>Nuclei Bulguları ({len(nuclei)})</h3></div>'
+                 f'<div class="stat-grid" style="margin-bottom:12px">{stats}</div>'
+                 f'{_vtable(["Severity", "Template", "Ad", "URL"], rows, "nucleifind")}</div>')
+
+    # ffuf — bulunan dizin / parametreler
+    if ffuf:
+        rows = [[r.get("kind", ""), str(r.get("status", "")), r.get("hit", ""),
+                 r.get("url", ""), str(r.get("length", ""))] for r in ffuf]
+        body += ('<div class="panel" style="margin-bottom:16px">'
+                 '<div class="panel-header"><span class="panel-icon">🔀</span>'
+                 f'<h3>Ffuf Keşifleri ({len(ffuf)})</h3></div>'
+                 f'{_vtable(["Tür", "Durum", "Bulgu", "URL", "Uzunluk"], rows, "ffuffind")}</div>')
+
+    # secrets (trufflehog)
+    if secrets.strip():
+        body += ('<div class="panel" style="margin-bottom:16px">'
+                 '<div class="panel-header"><span class="panel-icon">🔑</span>'
+                 '<h3>Secret Taraması (trufflehog)</h3></div>'
+                 '<p style="color:var(--muted);font-size:12px;margin:8px 0 12px;padding:8px 12px;'
+                 'background:var(--surface2);border-radius:6px;border-left:3px solid var(--border)">'
+                 'Sızmış anahtar/kimlik bilgisi adayları — her bulgu manuel doğrulanmalıdır.</p>'
+                 f'{_code_block(secrets)}</div>')
+
+    # cloud_enum
+    if cloud.strip():
+        body += ('<div class="panel">'
+                 '<div class="panel-header"><span class="panel-icon">☁️</span>'
+                 '<h3>Bulut Varlıkları (cloud_enum)</h3></div>'
+                 f'{_code_block(cloud)}</div>')
+
+    return (f'<div id="s-deepweb" class="section"><div class="sec-hdr"><div class="sec-hdr-inner">'
+            f'<div><h2>Deep Web Analysis</h2>'
+            f'<p class="sec-sub">Template zafiyet taraması, fuzzing, secret ve bulut varlık keşfi</p>'
             f'</div></div></div>{body}</div>')
 
 
@@ -2315,6 +2440,7 @@ def build_report(scan_dir, target: str, summary: dict = None) -> Path:
     exploits = _parse_searchsploit(scan_dir)
     cvss     = _parse_cvss(scan_dir)
     svcenum  = _parse_service_enum(scan_dir)
+    deepweb  = _parse_deepweb(scan_dir)
     smry_json= _parse_summary_json(scan_dir)
     smry     = summary or {}
 
@@ -2343,6 +2469,7 @@ def build_report(scan_dir, target: str, summary: dict = None) -> Path:
   {_nav("📊","CVSS Vulns","cvss", len(cvss["findings"])) if cvss["findings"] else ""}
   {_nav("🧨","Exploits","exploits", len(exploits["exploits"])) if exploits["exploits"] else ""}
   {_nav("🔎","Service Enum","svcenum", len(svcenum)) if svcenum else ""}
+  {_nav("🧬","Deep Web","deepweb", len(deepweb["nuclei"]) + len(deepweb["ffuf"])) if (deepweb["nuclei"] or deepweb["ffuf"] or deepweb["secrets"].strip() or deepweb["cloud"].strip()) else ""}
   {_nav("🌐","Subdomains","subdomains", len(subs["all"]))}
   {_nav("💻","Alive Hosts","alive", len(alive))}
 </div>
@@ -2366,6 +2493,7 @@ def build_report(scan_dir, target: str, summary: dict = None) -> Path:
         _section_cvss(cvss),
         _section_exploits(exploits),
         _section_service_enum(svcenum),
+        _section_deepweb(deepweb),
         _section_subdomains(subs),
         _section_alive(alive),
         _section_urls(urls),
@@ -2419,6 +2547,7 @@ def build_markdown_report(scan_dir, target: str, summary: dict = None) -> Path:
     exploits = _parse_searchsploit(scan_dir)
     cvss     = _parse_cvss(scan_dir)
     svcenum  = _parse_service_enum(scan_dir)
+    deepweb  = _parse_deepweb(scan_dir)
 
     L = []
     L.append(f"# OneAttack Raporu — {target}")
@@ -2443,6 +2572,13 @@ def build_markdown_report(scan_dir, target: str, summary: dict = None) -> Path:
     L.append(f"| Toplam URL | {len(urls.get('_all', [])):,} |")
     L.append(f"| Parametreli URL | {len(urls.get('params', [])):,} |")
     L.append(f"| Olası exploit (searchsploit) | {len(exploits['exploits']):,} |")
+    if deepweb["nuclei"]:
+        _nby = deepweb.get("nuclei_by_sev", {})
+        L.append(f"| Nuclei bulgu | {len(deepweb['nuclei']):,} "
+                 f"(C:{len(_nby.get('critical',[]))} H:{len(_nby.get('high',[]))} "
+                 f"M:{len(_nby.get('medium',[]))} L:{len(_nby.get('low',[]))}) |")
+    if deepweb["ffuf"]:
+        L.append(f"| Ffuf keşif | {len(deepweb['ffuf']):,} |")
     _cbs = cvss.get("by_severity", {})
     L.append(f"| CVE (CVSS v3.1) | {len(cvss['findings']):,} "
              f"(C:{len(_cbs.get('critical',[]))} H:{len(_cbs.get('high',[]))} "
@@ -2503,6 +2639,48 @@ def build_markdown_report(scan_dir, target: str, summary: dict = None) -> Path:
         for m in svcenum:
             L.append(f"- **{m['label']}** → `{m['file']}`")
         L.append("")
+
+    # Derin Web Analizi (Stage 7)
+    if deepweb["nuclei"] or deepweb["ffuf"] or deepweb["secrets"].strip() or deepweb["cloud"].strip():
+        L.append("## Derin Web Analizi (nuclei / ffuf / secrets)")
+        L.append("")
+        if deepweb["nuclei"]:
+            by = deepweb.get("nuclei_by_sev", {})
+            sev_line = " ".join(f"{s.upper()}:{len(by.get(s, []))}"
+                                for s in ["critical", "high", "medium", "low", "info"] if by.get(s))
+            L.append(f"### Nuclei Bulguları ({len(deepweb['nuclei'])}) — {sev_line}")
+            L.append("")
+            L.append("| Severity | Template | Ad | URL |")
+            L.append("|---|---|---|---|")
+            for f in deepweb["nuclei"][:500]:
+                L.append(f"| {f['severity'].upper()} | {_md_cell(f['template'])} | "
+                         f"{_md_cell(f.get('name',''))} | {_md_cell(f['url'])} |")
+            L.append("")
+        if deepweb["ffuf"]:
+            L.append(f"### Ffuf Keşifleri ({len(deepweb['ffuf'])})")
+            L.append("")
+            L.append("| Tür | Durum | Bulgu | URL |")
+            L.append("|---|---|---|---|")
+            for r in deepweb["ffuf"][:500]:
+                L.append(f"| {_md_cell(r.get('kind'))} | {_md_cell(r.get('status'))} | "
+                         f"{_md_cell(r.get('hit'))} | {_md_cell(r.get('url'))} |")
+            L.append("")
+        if deepweb["secrets"].strip():
+            L.append("### Secret Taraması (trufflehog)")
+            L.append("")
+            L.append("_Sızmış anahtar/kimlik bilgisi adayları — manuel doğrulanmalıdır._")
+            L.append("")
+            L.append("```")
+            L.extend(deepweb["secrets"].splitlines()[:200])
+            L.append("```")
+            L.append("")
+        if deepweb["cloud"].strip():
+            L.append("### Bulut Varlıkları (cloud_enum)")
+            L.append("")
+            L.append("```")
+            L.extend(deepweb["cloud"].splitlines()[:200])
+            L.append("```")
+            L.append("")
 
     # Canlı hostlar
     L.append("## Canlı Hostlar")

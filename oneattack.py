@@ -1949,6 +1949,28 @@ class OneAttackPipeline:
 
         # ── 5) Servise özel enumeration (açık porta göre koşullu) ─────────────
         services = self._parse_open_services(nmap_txt, ports) + udp_services
+
+        # Tam port taramasında bulunan web servislerini canlı-host listesine ekle →
+        # stage7 (nuclei/ffuf) standart dışı web portlarını (ör. 9000, 7001) da kapsar.
+        if _perf(self.cfg, "feed_portscan_to_httpx", True):
+            web_urls = []
+            for s in services:
+                p = s.get("port", "")
+                svc = s.get("service", "")
+                if "http" in svc or "web" in svc or p in ("80", "443", "8080", "8443", "8000", "8888", "9090", "3000", "5000"):
+                    scheme = "https" if ("https" in svc or "ssl" in svc or p in ("443", "8443")) else "http"
+                    web_urls.append(f"{scheme}://{ip}:{p}")
+            if web_urls:
+                acp = self._cp("stage3_alive")
+                existing = ([l.strip() for l in acp.read_text(errors="ignore").splitlines() if l.strip()]
+                            if acp.exists() else [])
+                merged = list(dict.fromkeys(existing + web_urls))
+                gained = len(merged) - len(existing)
+                if gained:
+                    write_lines(acp, merged)
+                    ok(f"Port taramasından canlı-host listesine +{gained} web servisi eklendi "
+                       f"(stage7 kapsayacak)")
+
         if _perf(self.cfg, "service_modules", True):
             modules_run = self._run_service_modules(ip, d, services)
         else:
@@ -2401,7 +2423,9 @@ class OneAttackPipeline:
 
         # v6.8: web olmayan IP hedefleri için nmap açık port / servis bulguları
         port_cnt = svuln_cnt = exploit_cnt = cvss_cnt = 0
+        nuclei_cnt = ffuf_cnt = 0
         cvss_by = {}
+        nuclei_by = {}
         try:
             import report_builder as _rb
             _nm = _rb._parse_nmap(self.out)
@@ -2411,9 +2435,13 @@ class OneAttackPipeline:
             _cv = _rb._parse_cvss(self.out)
             cvss_cnt = len(_cv.get("findings", []))
             cvss_by  = _cv.get("by_severity", {})
+            _dw = _rb._parse_deepweb(self.out)
+            nuclei_cnt = len(_dw.get("nuclei", []))
+            nuclei_by  = _dw.get("nuclei_by_sev", {})
+            ffuf_cnt   = len(_dw.get("ffuf", []))
         except Exception:
             pass
-        if port_cnt or svuln_cnt or exploit_cnt or cvss_cnt:
+        if port_cnt or svuln_cnt or exploit_cnt or cvss_cnt or nuclei_cnt or ffuf_cnt:
             print(f"\n{C.RED}{C.BOLD}  ⚠  FINDINGS SUMMARY{C.RESET}")
             if port_cnt:
                 print(f"  {C.RED}Open Ports       : {port_cnt}{C.RESET}")
@@ -2426,6 +2454,13 @@ class OneAttackPipeline:
                 print(f"  {C.RED}Service Vulns    : {svuln_cnt}  (nmap NSE){C.RESET}")
             if exploit_cnt:
                 print(f"  {C.RED}Exploit Matches  : {exploit_cnt}  (searchsploit){C.RESET}")
+            if nuclei_cnt:
+                nsev = " | ".join(f"{s.upper()}:{len(nuclei_by.get(s, []))}"
+                                  for s in ["critical","high","medium","low","info"]
+                                  if nuclei_by.get(s))
+                print(f"  {C.RED}Nuclei Findings  : {nuclei_cnt}  [{nsev}]{C.RESET}")
+            if ffuf_cnt:
+                print(f"  {C.RED}Ffuf Discoveries : {ffuf_cnt}  (dizin/parametre){C.RESET}")
             print()
 
     # ══════════════════════════════════════════════════════════════════════════
