@@ -118,6 +118,22 @@ def load_config(path=None):
         },
         "api_keys": {},
         "tools": {},
+        "performance": {
+            "full_port_scan":        True,   # stage6: tüm 65535 port (naabu/nmap -p-)
+            "port_scan_top_ports":   1000,   # full_port_scan=false iken TCP top-port
+            "initial_nmap":          True,   # stage1 hızlı ön nmap taraması
+            "initial_nmap_top_ports": 1000,
+            "os_detection":          True,   # nmap -O
+            "vuln_scan":             True,   # nmap NSE vulners,vuln (CVE/CVSS)
+            "searchsploit":          True,   # Exploit-DB eşleme
+            "udp_scan":              True,   # nmap -sU
+            "service_modules":       True,   # servise özel enum ana anahtarı
+            "nikto":                 True,
+            "gobuster":              True,
+            "snmp_brute":            True,   # onesixtyone community brute
+            "deep_crawl":            True,   # katana derin tarama
+            "crawl_depth":           5,
+        },
         "scope": {
             "out_of_scope_ips": [],   # taranmayacak IP/CIDR listesi
             "exclude_ports":    [],   # port taramalarından hariç tutulacak portlar
@@ -148,6 +164,14 @@ def _cfg_get(cfg: dict, *keys, default=None):
         if cur is None:
             return default
     return cur
+
+def _perf(cfg: dict, key, default):
+    """performance.<key> okur; yoksa geriye dönük uyumluluk için settings.<key>'e
+    düşer, o da yoksa default döner. Uzun süren taramaların açık-kapa anahtarları."""
+    v = _cfg_get(cfg, "performance", key, default=None)
+    if v is None:
+        v = _cfg_get(cfg, "settings", key, default=None)
+    return default if v is None else v
 
 # ── Logger ────────────────────────────────────────────────────────────────────
 def setup_logger(log_file):
@@ -1295,15 +1319,18 @@ class OneAttackPipeline:
                 (d / "wafw00f.txt").write_text(o1, encoding="utf-8", errors="replace")
         else:
             sub("wafw00f not found")
-        if tool_exists("nmap"):
+        if tool_exists("nmap") and _perf(self.cfg, "initial_nmap", True):
             nmap_target = target_ip if target_ip else tgt
             excl = _exclude_ports_arg(self.cfg, "nmap")
-            # Hızlı ön tarama (top 1000). IP hedeflerinde tam 65535 port taraması
+            top = int(_perf(self.cfg, "initial_nmap_top_ports", 1000))
+            # Hızlı ön tarama (top-ports). IP hedeflerinde tam 65535 port taraması
             # + servise özel enumeration ayrı bir aşamada (stage6) naabu ile yapılır.
             run_cmd(
-                f"nmap -sV -sC --open -T4 --top-ports 1000{excl} {nmap_target} -oN {d}/nmap.txt",
+                f"nmap -sV -sC --open -T4 --top-ports {top}{excl} {nmap_target} -oN {d}/nmap.txt",
                 timeout=T["nmap"], log=self.log, label="nmap", retries=1, retry_delay=5
             )
+        elif tool_exists("nmap"):
+            sub("nmap ön taraması devre dışı (performance.initial_nmap=false)")
         else:
             sub("nmap not found")
         # theHarvester bir alan adı gerektirir — IP/CIDR hedeflerinde atlanır.
@@ -1549,7 +1576,8 @@ class OneAttackPipeline:
                     f"-concurrency {conc}" if "-concurrency" in kh else "",
                     "-timeout 15" if "-timeout" in kh else "",
                 ]))
-                run_cmd(f"katana -list {kin} -d 5 {flags} -o {f_kat}",
+                depth = int(_perf(self.cfg, "crawl_depth", 5)) if _perf(self.cfg, "deep_crawl", True) else 2
+                run_cmd(f"katana -list {kin} -d {depth} {flags} -o {f_kat}",
                         timeout=T["katana"], log=self.log, label="katana", retries=2, retry_delay=8)
                 if not f_kat.exists() or f_kat.stat().st_size == 0:
                     run_cmd(f"katana -list {kin} -d 3 -silent -o {f_kat}",
@@ -1642,11 +1670,20 @@ class OneAttackPipeline:
         rate = int(_cfg_get(self.cfg, "settings", "rate_limit", default=100)) * 10
         rate = min(max(rate, 1000), 10000)
 
+        # performance.full_port_scan: false → yalnızca en yaygın portlar taranır (hızlı)
+        full = bool(_perf(self.cfg, "full_port_scan", True))
+        top  = int(_perf(self.cfg, "port_scan_top_ports", 1000))
+        naabu_scope = "-p -" if full else f"-top-ports {top}"
+        nmap_scope  = "-p-"  if full else f"--top-ports {top}"
+
         if tool_exists("naabu"):
-            info(f"naabu — full port scan (65535 ports, rate={rate})")
+            if full:
+                info(f"naabu — full port scan (65535 ports, rate={rate})")
+            else:
+                info(f"naabu — top {top} ports (full_port_scan=false, rate={rate})")
             excl = _exclude_ports_arg(self.cfg, "naabu")
             run_cmd(
-                f"naabu -host {ip} -p - -rate {rate} -silent{excl} -o {ports_file}",
+                f"naabu -host {ip} {naabu_scope} -rate {rate} -silent{excl} -o {ports_file}",
                 timeout=T["naabu"], log=self.log, label="naabu", retries=1, retry_delay=5
             )
             # Dry-run: naabu çıktı üretmez → downstream komutları göstermek için
@@ -1659,7 +1696,7 @@ class OneAttackPipeline:
             tmp = d / "_nmap_fast.txt"
             excl = _exclude_ports_arg(self.cfg, "nmap")
             run_cmd(
-                f"nmap -p- --min-rate 1500 -T4 -Pn --open{excl} {ip} -oG {tmp}",
+                f"nmap {nmap_scope} --min-rate 1500 -T4 -Pn --open{excl} {ip} -oG {tmp}",
                 timeout=T["nmap"], log=self.log, label="nmap-fast", retries=1, retry_delay=5
             )
             # grep'able çıktıdan portları çıkar → naabu formatına normalize et
@@ -1726,11 +1763,14 @@ class OneAttackPipeline:
         nmap_xml = d / "nmap_services.xml"
         # KATANA Faz 2: yetkili vuln taraması ~ nmap NSE (vulners + vuln kategorisi)
         # → CVE + CVSS v3.1 skorları. config settings.vuln_scan ile kapatılabilir.
-        vuln = bool(_cfg_get(self.cfg, "settings", "vuln_scan", default=True))
+        vuln = bool(_perf(self.cfg, "vuln_scan", True))
+        os_det = bool(_perf(self.cfg, "os_detection", True))
         script_arg = " --script vulners,vuln" if vuln else " -sC"
-        info(f"nmap deep scan on {len(ports)} open ports (-sV{' +vuln/CVSS' if vuln else ' -sC'} -O)")
+        o_arg = " -O" if os_det else ""
+        info(f"nmap deep scan on {len(ports)} open ports "
+             f"(-sV{' +vuln/CVSS' if vuln else ' -sC'}{' -O' if os_det else ''})")
         run_cmd(
-            f"nmap -sV{script_arg} -O -T4 -Pn -p {port_csv} {ip} -oN {nmap_txt} -oX {nmap_xml}",
+            f"nmap -sV{script_arg}{o_arg} -T4 -Pn -p {port_csv} {ip} -oN {nmap_txt} -oX {nmap_xml}",
             timeout=T["nmap"], log=self.log, label="nmap-deep", retries=1, retry_delay=5
         )
         # Rapor bu dosyayı 01_oneattack/nmap.txt'ten okuyor → daha zengin sonucu oraya kopyala
@@ -1743,7 +1783,9 @@ class OneAttackPipeline:
         # ── 3) searchsploit ile CVE / exploit eşleme (nmap XML'den) ───────────
         exploit_count = 0
         ss_txt = d / "searchsploit.txt"
-        if tool_exists("searchsploit"):
+        if not _perf(self.cfg, "searchsploit", True):
+            sub("searchsploit devre dışı (performance.searchsploit=false)")
+        elif tool_exists("searchsploit"):
             if DRY_RUN or (nmap_xml.exists() and nmap_xml.stat().st_size > 0):
                 info("searchsploit — nmap servis versiyonlarını Exploit-DB ile eşliyor")
                 _, out = run_cmd(
@@ -1765,11 +1807,19 @@ class OneAttackPipeline:
             sub("searchsploit not found (exploitdb paketi) — CVE eşleme atlandı")
 
         # ── 4) UDP top-ports taraması (SNMP/DNS/NTP/IKE dış ağda kritik) ──────
-        udp_services = self._udp_scan(ip, d)
+        if _perf(self.cfg, "udp_scan", True):
+            udp_services = self._udp_scan(ip, d)
+        else:
+            sub("UDP taraması devre dışı (performance.udp_scan=false)")
+            udp_services = []
 
         # ── 5) Servise özel enumeration (açık porta göre koşullu) ─────────────
         services = self._parse_open_services(nmap_txt, ports) + udp_services
-        modules_run = self._run_service_modules(ip, d, services)
+        if _perf(self.cfg, "service_modules", True):
+            modules_run = self._run_service_modules(ip, d, services)
+        else:
+            sub("Servise özel enum modülleri devre dışı (performance.service_modules=false)")
+            modules_run = []
 
         checkpoint(self._cp("stage6_done"),
                    [f"ports:{len(ports)}", f"udp:{len(udp_services)}",
@@ -1884,7 +1934,9 @@ class OneAttackPipeline:
                 port = s["port"]
                 scheme = "https" if ("https" in s["service"] or port in ("443", "8443")) else "http"
                 base = f"{scheme}://{ip}:{port}"
-                if tool_exists("nikto"):
+                if not _perf(self.cfg, "nikto", True):
+                    sub("nikto devre dışı (performance.nikto=false)")
+                elif tool_exists("nikto"):
                     info(f"nikto → {base}")
                     of = d / f"enum_nikto_{port}.txt"
                     run_cmd(f"nikto -h {base} -maxtime 300 -ask no -nointeractive -o {of} -Format txt",
@@ -1892,7 +1944,9 @@ class OneAttackPipeline:
                     _record("web/nikto", "nikto", of, base)
                 else:
                     sub("nikto not found — web zafiyet taraması atlandı")
-                if tool_exists("gobuster") and (DRY_RUN or (wl and Path(wl).exists())):
+                if not _perf(self.cfg, "gobuster", True):
+                    sub("gobuster devre dışı (performance.gobuster=false)")
+                elif tool_exists("gobuster") and (DRY_RUN or (wl and Path(wl).exists())):
                     info(f"gobuster dir → {base}")
                     of = d / f"enum_gobuster_{port}.txt"
                     run_cmd(f"gobuster dir -u {base} -w {wl} -q -t 30 -k --no-error -o {of}",
@@ -1921,7 +1975,9 @@ class OneAttackPipeline:
 
         # ── SNMP (snmpwalk + onesixtyone) ─────────────────────────────────────
         if _svc_ports("snmp"):
-            if tool_exists("onesixtyone"):
+            if not _perf(self.cfg, "snmp_brute", True):
+                sub("onesixtyone SNMP brute devre dışı (performance.snmp_brute=false)")
+            elif tool_exists("onesixtyone"):
                 info(f"onesixtyone → {ip} (SNMP community brute)")
                 of = d / "enum_snmp_onesixtyone.txt"
                 run_cmd(f"onesixtyone {ip} public private manager",
@@ -2362,6 +2418,29 @@ def main():
     p.add_argument("--no-host-discovery", action="store_true", dest="no_host_disc",
                    help="CIDR hedeflerini canlı host'lara genişletme (nmap -sn ping sweep'i atla)")
     p.add_argument("--config",          default=str(CFG_FILE))
+
+    # ── Performans profilleri (uzun süren taramaları aç/kapa) ──────────────────
+    perf = p.add_argument_group("Performans (uzun süren taramalar)")
+    perf.add_argument("--fast", action="store_true",
+                      help="Hızlı profil: tam port taraması, UDP, OS tespiti, vuln NSE, "
+                           "nikto, gobuster ve derin crawl kapatılır.")
+    perf.add_argument("--thorough", "--full", action="store_true", dest="thorough",
+                      help="Kapsamlı profil: tüm uzun süren taramalar açılır.")
+    # Granüler ezmeler (config'i ve profili ezer)
+    perf.add_argument("--no-full-ports",  action="store_true", help="Tam 65535 port taraması yerine top-ports")
+    perf.add_argument("--full-ports",     action="store_true", help="Tam 65535 port taramasını zorla")
+    perf.add_argument("--no-udp",         action="store_true", help="UDP taramasını atla")
+    perf.add_argument("--no-vuln",        action="store_true", help="nmap NSE vulners/vuln (CVE/CVSS) atla")
+    perf.add_argument("--no-os",          action="store_true", help="nmap -O OS tespitini atla")
+    perf.add_argument("--no-searchsploit",action="store_true", help="Exploit-DB eşlemeyi atla")
+    perf.add_argument("--no-service-enum",action="store_true", help="Servise özel enum modüllerini atla")
+    perf.add_argument("--no-nikto",       action="store_true", help="nikto web taramasını atla")
+    perf.add_argument("--no-gobuster",    action="store_true", help="gobuster dizin brute atla")
+    perf.add_argument("--no-snmp-brute",  action="store_true", help="onesixtyone SNMP brute atla")
+    perf.add_argument("--no-crawl",       action="store_true", help="katana derin crawl yerine sığ (derinlik 2)")
+    perf.add_argument("--top-ports",      type=int, metavar="N",
+                      help="Tam tarama kapalıyken taranacak TCP top-port sayısı (varsayılan 1000)")
+
     args = p.parse_args()
 
     global DRY_RUN
@@ -2370,6 +2449,39 @@ def main():
         print(f"{C.YELLOW}{C.BOLD}  ⚙  DRY-RUN modu — hiçbir tarama gerçekten çalıştırılmayacak.{C.RESET}")
 
     cfg = load_config(Path(args.config))
+
+    # ── Performans profillerini / CLI ezmelerini uygula ────────────────────────
+    perf_cfg = cfg.setdefault("performance", {})
+    if args.fast and args.thorough:
+        err("--fast ve --thorough birlikte kullanılamaz"); sys.exit(1)
+    if args.fast:
+        perf_cfg.update({
+            "full_port_scan": False, "udp_scan": False, "os_detection": False,
+            "vuln_scan": False, "nikto": False, "gobuster": False,
+            "deep_crawl": False,
+        })
+        info("Performans profili: --fast (uzun süren taramalar kısıldı)")
+    if args.thorough:
+        perf_cfg.update({
+            "full_port_scan": True, "udp_scan": True, "os_detection": True,
+            "vuln_scan": True, "searchsploit": True, "service_modules": True,
+            "nikto": True, "gobuster": True, "snmp_brute": True, "deep_crawl": True,
+        })
+        info("Performans profili: --thorough (tüm taramalar açık)")
+    # Granüler ezmeler — profilden sonra uygulanır (öncelik CLI'da)
+    if args.no_full_ports:   perf_cfg["full_port_scan"] = False
+    if args.full_ports:      perf_cfg["full_port_scan"] = True
+    if args.no_udp:          perf_cfg["udp_scan"] = False
+    if args.no_vuln:         perf_cfg["vuln_scan"] = False
+    if args.no_os:           perf_cfg["os_detection"] = False
+    if args.no_searchsploit: perf_cfg["searchsploit"] = False
+    if args.no_service_enum: perf_cfg["service_modules"] = False
+    if args.no_nikto:        perf_cfg["nikto"] = False
+    if args.no_gobuster:     perf_cfg["gobuster"] = False
+    if args.no_snmp_brute:   perf_cfg["snmp_brute"] = False
+    if args.no_crawl:        perf_cfg["deep_crawl"] = False
+    if args.top_ports:       perf_cfg["port_scan_top_ports"] = int(args.top_ports)
+
     default_scheme = (_cfg_get(cfg, "settings", "default_scheme", default="https") or "https").strip()
 
     url_targets = []

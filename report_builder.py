@@ -2065,6 +2065,243 @@ function tmSearch() {
 """
 
 
+# ── Teknik Kavramlar (statik metodoloji bölümü) ─────────────────────────────────
+# Sızma testi raporlarında yer alan test türleri, metodoloji, risk seviyeleri ve
+# kullanıcı profillerine ilişkin sabit bilgi metni. Hem Markdown hem HTML raporda
+# kullanılır.
+_TK_USER_PROFILES = [
+    ("Anonim Kullanıcı",
+     "İnternet üzerinden, kuruluşun web servislerine erişebilen ancak web "
+     "uygulamalarına giriş yetkilerine sahip olmayan kullanıcıyı temsil eder. "
+     "Kuruluşa ait web uygulamalarının üyesi olmayan kullanıcıların sistem için "
+     "oluşturabileceği tehditleri tespit etmek ve ilgili zayıflıkları bertaraf "
+     "etmek adına gerekli çözümler oluşturmak amacıyla bu profil kullanılmalıdır."),
+    ("Kuruluş Müşterisi",
+     "İnternet üzerinden, kuruluşun web servislerine erişebilen ve web "
+     "uygulamalarına giriş yetkilerine sahip olan kurumsal veya bireysel "
+     "kullanıcıları temsil eder. İnternet üzerinde kuruluşa ait web uygulamalarının "
+     "üyesi olan kullanıcıların sistem için oluşturabileceği tehditleri tespit etmek "
+     "ve ilgili zayıflıkları bertaraf etmek adına gerekli çözümler oluşturmak "
+     "amacıyla bu profil kullanılmalıdır."),
+    ("Kuruluş Misafiri",
+     "Kuruluşu ziyaret eden kişilerin misafir ağında oluşturabileceği tehditleri "
+     "tespit etmek ve ilgili zayıflıkları bertaraf etmek adına gerekli çözümler "
+     "oluşturmak amacıyla bu profil kullanılmalıdır."),
+    ("Kuruluş Personeli",
+     "Kuruluş personelinin çalışma ortamını kullanarak sahip olduğu yetkiler ile "
+     "sistemde oluşturabileceği tehditleri tespit etmek ve ilgili zayıflıkları "
+     "bertaraf etmek adına gerekli çözümler oluşturmak amacıyla bu profil "
+     "kullanılmalıdır. Kuruluş personeli profili ile gerçekleştirilecek testlerde, "
+     "kuruluş çapında en yaygın olarak kullanılan çalışan profilinin seçilmesinin "
+     "yanında, yerel yönetici (ing. local admin) yetkisine sahip çalışan profilleri "
+     "ile de sızma testleri gerçekleştirilir. Kuruluş personeli profili ile yapılan "
+     "testlerde, testi yapan kişi/kuruluşa kuruluş tarafından tanımlanan erişim "
+     "yetkileri ve verilen izinler raporda açıkça ifade edilmelidir."),
+    ("Diğer Kullanıcı",
+     "Sızma testlerinin, yukarıda tanımlanan diğer dört kullanıcı profiline uymayan "
+     "bir kullanıcı profili ile gerçekleştirilmesi durumunda, kullanılan her bir "
+     "profil için tanımlanan hak ve yetkiler bu başlık altında açıkça ifade edilir."),
+]
+
+_TK_ACCESS_POINTS = [
+    ("İnternet",
+     "Kurum, Kuruluş ve Ortaklıklar ağından bağımsız bir konumdan, Kurum, Kuruluş "
+     "ve Ortaklıklar'ın internet üzerinde sahip olduğu IP ağı taranarak sistem "
+     "tespiti, servis tespiti ve açıklık taraması adımları gerçekleştirilir."),
+    ("İç Ağ",
+     "Kurum, Kuruluş ve Ortaklıkların iç ağında sistem tespiti, servis tespiti ve "
+     "açıklık taraması adımlarının yanında şu faaliyetler gerçekleştirilir: kurum "
+     "yerel ağ haritası tespiti; belirlenen açık portlar üzerinden içerik filtreleme, "
+     "güvenlik duvarı atlatma ve bilgi kaçırma testleri; yerel alan ağı içerisinde "
+     "güvenlik açığı taraması; kurum yerel ağında araya girme teknikleri ile "
+     "hassasiyet derecesi yüksek bilgilerin elde edilmeye çalışılması; elde edilen "
+     "bilgiler ışığında kullanıcı bilgisayarları, sunucu sistemleri ve aktif cihazlara "
+     "yönelik ele geçirme saldırıları; ele geçirilen sunucu ve kullanıcı bilgisayarları "
+     "üzerinden daha kritik bilgilere ulaşılmaya çalışılması."),
+]
+
+_TK_TEST_TYPES = [
+    ("Beyaz Kutu",
+     "Ağ'daki tüm sistemlerden kaynak kodu dahil bilgi sahibi olarak yapılan sızma "
+     "testi türü. Test uzmanının dışarıdan ya da içeriden ağa girmeye ve zarar "
+     "vermeye çalışmasının benzetimidir."),
+    ("Gri Kutu",
+     "İç ağda bulunan yetkisiz bir kullanıcının sistemlere verebileceği zararın "
+     "analizini sağlayan test türü. Veri çalınması, yetki yükseltme ve ağ paket "
+     "kaydedicilerine karşı ağ zayıflıklarını denetler."),
+    ("Siyah Kutu",
+     "Saldırı yapılacak ağ hakkında hiçbir bilgi sahibi olmadan dışarıdan ağa "
+     "ulaşmaya çalışan saldırganın verebileceği zararın boyutlarının algılanmasını "
+     "sağlayan test türü."),
+]
+
+_TK_METHODOLOGY_INTRO = (
+    "Gerçekleştirilen tüm testler; NIST SP 800-115 Bilgi Güvenliği Testi ve "
+    "Değerlendirmesi Teknik Kılavuzu, Sermaye Piyasası Kurulu Bilgi Sistemleri "
+    "Yönetimine İlişkin Usul ve Esaslar Tebliği Ek-1 Bilgi Sistemleri Sızma "
+    "Testleri Usul ve Esasları, PCI DSS Sızma Testi Kılavuzu ve OWASP Test "
+    "Kılavuzu'na dayalıdır. Sızma testi faaliyetlerinin aşamaları aşağıdaki gibidir:"
+)
+_TK_METHODOLOGY_STEPS = [
+    ("Planlama", "Müşteri hedefleri toplanır ve katılım kuralları elde edilir."),
+    ("Keşif", "Potansiyel güvenlik açıklarını, zayıf alanları ve istismarları "
+              "belirlemek için tarama ve enümerasyon işlemleri gerçekleştirilir."),
+    ("Saldırı", "Tarama ve sömürme yoluyla olası güvenlik açıkları tespit edilir "
+                "ve yeni erişim üzerine ek keşif gerçekleştirilir."),
+    ("Raporlama", "Bulunan tüm güvenlik açıkları ve sömürmeler ile başarısız "
+                  "girişimler ve şirketin güçlü ve zayıf yönleri belgelenir."),
+    ("Yeniden Test ve Doğrulama", "İyileştirmeler sonrası zafiyetlerin gerçekten "
+                                  "kapatılıp kapatılmadığını doğrulamak için yeniden testler yapılır."),
+]
+
+_TK_RISK_LEVELS = [
+    ("Acil", "N/A",
+     "Niteliksiz saldırgan tarafından işletme dış ağından gerçekleştirilen ve "
+     "sistemin tamamen ele geçirilmesi ile sonuçlanan saldırılara sebep olan açıklardır."),
+    ("Kritik", "9.0 – 10.0",
+     "Nitelikli saldırgan tarafından işletme dış ağından gerçekleştirilen ve "
+     "sistemin tamamen ele geçirilmesi ile sonuçlanan saldırılara sebep olan açıklardır."),
+    ("Yüksek", "7.0 – 8.9",
+     "İşletme dış ağından gerçekleştirilen ve kısıtlı hak yükseltmesi veya hizmet "
+     "dışı kalma ile sonuçlanan, ayrıca yerel ağdan ya da sunucu üzerinden "
+     "gerçekleştirilen ve hak yükseltmeyi sağlayan saldırılara sebep olan açıklardır."),
+    ("Orta", "4.0 – 6.9",
+     "Yerel ağdan veya sunucu üzerinden gerçekleştirilen ve hizmet dışı bırakılma "
+     "ile sonuçlanan saldırılara sebep olan açıklardır."),
+    ("Düşük", "0.1 – 3.9",
+     "Etkilerinin tam olarak belirlenemediği ve literatürdeki en iyi sıkılaştırma "
+     "yöntemlerinin izlenmemesinden kaynaklanan eksikliklerdir."),
+    ("Bilgi", "N/A",
+     "Doğrudan güvenlik açığı olarak kullanılmayan ancak saldırgan için bilgi "
+     "sağlayabilen, saldırı vektörlerinin oluşturulmasını kolaylaştıran çeşitli "
+     "metin, görsel ve benzeri unsurlardır."),
+]
+
+
+def _teknik_kavramlar_md() -> list:
+    """Teknik Kavramlar bölümünü Markdown satırları olarak döndürür."""
+    L = []
+    L.append("## Teknik Kavramlar")
+    L.append("")
+    L.append("Sızma testi sürecinde uygulanan test türleri, kullanılan metodoloji "
+             "ve raporda yer alan kavramlara ilişkin ayrıntılı bilgiler aşağıda yer almaktadır.")
+    L.append("")
+
+    L.append("### Kullanıcı Profilleri")
+    L.append("")
+    L.append("| Profil | Açıklama |")
+    L.append("|---|---|")
+    for name, desc in _TK_USER_PROFILES:
+        L.append(f"| **{_md_cell(name)}** | {_md_cell(desc)} |")
+    L.append("")
+
+    L.append("### Erişim Noktaları")
+    L.append("")
+    L.append("| Nokta | Açıklama |")
+    L.append("|---|---|")
+    for name, desc in _TK_ACCESS_POINTS:
+        L.append(f"| **{_md_cell(name)}** | {_md_cell(desc)} |")
+    L.append("")
+
+    L.append("### Uygulanan Testler")
+    L.append("")
+    for name, desc in _TK_TEST_TYPES:
+        L.append(f"- **{name}:** {desc}")
+    L.append("")
+
+    L.append("### Kullanılan Metodoloji")
+    L.append("")
+    L.append(_TK_METHODOLOGY_INTRO)
+    L.append("")
+    for i, (name, desc) in enumerate(_TK_METHODOLOGY_STEPS, 1):
+        L.append(f"{i}. **{name}** – {desc}")
+    L.append("")
+
+    L.append("### Risk Seviyeleri ve Kriterler")
+    L.append("")
+    L.append("Sızma testi çalışmalarında bulunan açıklar, aşağıdaki risk seviyelerine "
+             "göre değerlendirilmiştir. Bu değerlendirmede Sermaye Piyasası Kurulu Bilgi "
+             "Sistemleri Yönetimine İlişkin Usul ve Esaslar Tebliği Ek-1'de yer alan bulgu "
+             "önem dereceleri kullanılmıştır.")
+    L.append("")
+    L.append("| Seviye | CVSS v3 | Açıklama |")
+    L.append("|---|---|---|")
+    for sev, cvss, desc in _TK_RISK_LEVELS:
+        L.append(f"| **{_md_cell(sev)}** | {_md_cell(cvss)} | {_md_cell(desc)} |")
+    L.append("")
+    return L
+
+
+def _section_teknik() -> str:
+    """Teknik Kavramlar bölümünü HTML olarak döndürür."""
+    def _rows2(pairs):
+        return "".join(
+            f'<tr><td style="white-space:nowrap;font-weight:600;vertical-align:top">'
+            f'{_e(a)}</td><td>{_e(b)}</td></tr>' for a, b in pairs)
+
+    profiles = _rows2(_TK_USER_PROFILES)
+    access   = _rows2(_TK_ACCESS_POINTS)
+    tests = "".join(
+        f'<div class="panel" style="margin-bottom:12px"><div class="panel-header">'
+        f'<span class="panel-icon">🧪</span><h3>{_e(name)}</h3></div>'
+        f'<p style="color:var(--muted);font-size:13px;margin:8px 0 4px">{_e(desc)}</p></div>'
+        for name, desc in _TK_TEST_TYPES)
+    steps = "".join(
+        f'<li style="margin-bottom:6px"><strong>{_e(name)}</strong> — {_e(desc)}</li>'
+        for name, desc in _TK_METHODOLOGY_STEPS)
+
+    sev_col = {"Acil": "#b91c1c", "Kritik": "#ef4444", "Yüksek": "#fb923c",
+               "Orta": "#eab308", "Düşük": "#3b82f6", "Bilgi": "#64748b"}
+    risk_rows = "".join(
+        f'<tr><td style="white-space:nowrap"><span style="display:inline-block;'
+        f'padding:2px 10px;border-radius:6px;font-weight:600;color:#fff;'
+        f'background:{sev_col.get(sev, "#64748b")}">{_e(sev)}</span></td>'
+        f'<td style="white-space:nowrap;font-family:monospace">{_e(cvss)}</td>'
+        f'<td>{_e(desc)}</td></tr>' for sev, cvss, desc in _TK_RISK_LEVELS)
+
+    tbl = ('border-collapse:collapse;width:100%;font-size:13px')
+    th  = ('text-align:left;padding:8px 10px;border-bottom:2px solid var(--border);'
+           'color:var(--muted);font-size:12px;text-transform:uppercase')
+    _ = th  # (inline styles below)
+
+    body = f'''
+<div class="panel" style="margin-bottom:16px">
+  <div class="panel-header"><span class="panel-icon">👤</span><h3>Kullanıcı Profilleri</h3></div>
+  <table style="{tbl}">
+    <thead><tr><th style="{th}">Profil</th><th style="{th}">Açıklama</th></tr></thead>
+    <tbody>{profiles}</tbody>
+  </table>
+</div>
+<div class="panel" style="margin-bottom:16px">
+  <div class="panel-header"><span class="panel-icon">🌍</span><h3>Erişim Noktaları</h3></div>
+  <table style="{tbl}">
+    <thead><tr><th style="{th}">Nokta</th><th style="{th}">Açıklama</th></tr></thead>
+    <tbody>{access}</tbody>
+  </table>
+</div>
+<div style="margin-bottom:16px">
+  <h3 style="margin:0 0 10px;font-size:15px">Uygulanan Testler</h3>
+  {tests}
+</div>
+<div class="panel" style="margin-bottom:16px">
+  <div class="panel-header"><span class="panel-icon">📋</span><h3>Kullanılan Metodoloji</h3></div>
+  <p style="color:var(--muted);font-size:13px;margin:8px 0 12px">{_e(_TK_METHODOLOGY_INTRO)}</p>
+  <ol style="font-size:13px;padding-left:20px;margin:0">{steps}</ol>
+</div>
+<div class="panel">
+  <div class="panel-header"><span class="panel-icon">⚖️</span><h3>Risk Seviyeleri ve Kriterler</h3></div>
+  <table style="{tbl}">
+    <thead><tr><th style="{th}">Seviye</th><th style="{th}">CVSS v3</th><th style="{th}">Açıklama</th></tr></thead>
+    <tbody>{risk_rows}</tbody>
+  </table>
+</div>'''
+
+    return (f'<div id="s-teknik" class="section"><div class="sec-hdr"><div class="sec-hdr-inner">'
+            f'<div><h2>Teknik Kavramlar</h2>'
+            f'<p class="sec-sub">Test türleri, kullanıcı profilleri, metodoloji ve risk seviyeleri</p>'
+            f'</div></div></div>{body}</div>')
+
+
 # ── Builder ────────────────────────────────────────────────────────────────────
 def build_report(scan_dir, target: str, summary: dict = None) -> Path:
     scan_dir = Path(scan_dir)
@@ -2097,6 +2334,7 @@ def build_report(scan_dir, target: str, summary: dict = None) -> Path:
 </div>
 <div class="nav-grp"><div class="nav-lbl">Overview</div>
   {_nav("🏠","Dashboard","overview")}
+  {_nav("📖","Teknik Kavramlar","teknik")}
   {_nav("🗺️","Threat Map","threatmap", len(subs["all"]))}
 </div>
 <div class="nav-grp"><div class="nav-lbl">Attack</div>
@@ -2121,6 +2359,7 @@ def build_report(scan_dir, target: str, summary: dict = None) -> Path:
 
     sections = "".join([
         _section_overview(target, ts, oneattack, nmap, subs, alive, urls, smry, smry_json),
+        _section_teknik(),
         _section_threatmap(target, subs, alive),
         _section_oneattack(oneattack),
         _section_network(nmap),
@@ -2188,6 +2427,9 @@ def build_markdown_report(scan_dir, target: str, summary: dict = None) -> Path:
     L.append(f"- **Tarih:** {ts}")
     L.append(f"- **Çıktı dizini:** `{scan_dir}`")
     L.append("")
+
+    # Teknik Kavramlar (statik metodoloji bölümü)
+    L.extend(_teknik_kavramlar_md())
 
     # Özet
     L.append("## Özet")
