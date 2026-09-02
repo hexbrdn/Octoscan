@@ -118,29 +118,6 @@ def load_config(path=None):
         },
         "api_keys": {},
         "tools": {},
-        "performance": {
-            "full_port_scan":        True,   # stage6: tüm 65535 port (naabu/nmap -p-)
-            "port_scan_top_ports":   1000,   # full_port_scan=false iken TCP top-port
-            "initial_nmap":          True,   # stage1 hızlı ön nmap taraması
-            "initial_nmap_top_ports": 1000,
-            "os_detection":          True,   # nmap -O
-            "vuln_scan":             True,   # nmap NSE vulners,vuln (CVE/CVSS)
-            "searchsploit":          True,   # Exploit-DB eşleme
-            "udp_scan":              True,   # nmap -sU
-            "service_modules":       True,   # servise özel enum ana anahtarı
-            "nikto":                 True,
-            "gobuster":              True,
-            "snmp_brute":            True,   # onesixtyone community brute
-            "deep_crawl":            True,   # katana derin tarama
-            "crawl_depth":           5,
-            "active_dns_brute":      True,   # stage2: puredns/massdns DNS brute
-            "dns_permutation":       True,   # stage2: alterx/dnsgen permütasyon
-            "cloud_recon":           True,   # stage1: cloud_enum
-            "feed_portscan_to_httpx": True,  # stage3: nmap web portlarını httpx'e besle
-            "nuclei":                True,   # stage7: template zafiyet taraması
-            "ffuf":                  True,   # stage7: parametre/dizin fuzzing
-            "secret_scan":           True,   # stage7: trufflehog secret tarama
-        },
         "scope": {
             "out_of_scope_ips": [],   # taranmayacak IP/CIDR listesi
             "exclude_ports":    [],   # port taramalarından hariç tutulacak portlar
@@ -171,14 +148,6 @@ def _cfg_get(cfg: dict, *keys, default=None):
         if cur is None:
             return default
     return cur
-
-def _perf(cfg: dict, key, default):
-    """performance.<key> okur; yoksa geriye dönük uyumluluk için settings.<key>'e
-    düşer, o da yoksa default döner. Uzun süren taramaların açık-kapa anahtarları."""
-    v = _cfg_get(cfg, "performance", key, default=None)
-    if v is None:
-        v = _cfg_get(cfg, "settings", key, default=None)
-    return default if v is None else v
 
 # ── Logger ────────────────────────────────────────────────────────────────────
 def setup_logger(log_file):
@@ -274,9 +243,6 @@ T = {
     "httpx": 1800,
     "gau": 3600, "waybackurls": 3600, "katana": 3600, "hakrawler": 1800,
     "naabu": 1800, "searchsploit": 300,
-    # Yeni araçlar
-    "puredns": 1800, "massdns": 1800, "alterx": 600, "dnsgen": 600,
-    "nuclei": 3600, "ffuf": 1800, "trufflehog": 1200, "cloud_enum": 900,
 }
 
 # ── URL Patterns ──────────────────────────────────────────────────────────────
@@ -1094,7 +1060,7 @@ class OneAttackPipeline:
         self.reruns          = {}
 
         for d in ["01_oneattack", "02_subdomains", "03_alive", "04_urls",
-                  "05_categorized", "06_services", "07_deepweb", "checkpoints"]:
+                  "05_categorized", "06_services", "checkpoints"]:
             (self.out / d).mkdir(parents=True, exist_ok=True)
 
         self.log = setup_logger(self.out / "pipeline.log")
@@ -1329,18 +1295,15 @@ class OneAttackPipeline:
                 (d / "wafw00f.txt").write_text(o1, encoding="utf-8", errors="replace")
         else:
             sub("wafw00f not found")
-        if tool_exists("nmap") and _perf(self.cfg, "initial_nmap", True):
+        if tool_exists("nmap"):
             nmap_target = target_ip if target_ip else tgt
             excl = _exclude_ports_arg(self.cfg, "nmap")
-            top = int(_perf(self.cfg, "initial_nmap_top_ports", 1000))
-            # Hızlı ön tarama (top-ports). IP hedeflerinde tam 65535 port taraması
+            # Hızlı ön tarama (top 1000). IP hedeflerinde tam 65535 port taraması
             # + servise özel enumeration ayrı bir aşamada (stage6) naabu ile yapılır.
             run_cmd(
-                f"nmap -sV -sC --open -T4 --top-ports {top}{excl} {nmap_target} -oN {d}/nmap.txt",
+                f"nmap -sV -sC --open -T4 --top-ports 1000{excl} {nmap_target} -oN {d}/nmap.txt",
                 timeout=T["nmap"], log=self.log, label="nmap", retries=1, retry_delay=5
             )
-        elif tool_exists("nmap"):
-            sub("nmap ön taraması devre dışı (performance.initial_nmap=false)")
         else:
             sub("nmap not found")
         # theHarvester bir alan adı gerektirir — IP/CIDR hedeflerinde atlanır.
@@ -1360,21 +1323,6 @@ class OneAttackPipeline:
                 run_cmd(f"shodan host {st}", out_file=d / "shodan.txt", timeout=T["shodan"], log=self.log, label="shodan")
         else:
             sub("shodan not configured")
-
-        # ── Bulut varlık keşfi (cloud_enum) — S3/Azure/GCP public depolama ─────
-        # Marka/keyword tabanlı olduğundan yalnızca domain hedeflerinde çalışır.
-        if _perf(self.cfg, "cloud_recon", True) and not self.is_ip:
-            if tool_exists("cloud_enum"):
-                keyword = tgt.split(".")[0]   # ör. "example.com" → "example"
-                cf = d / "cloud_enum.txt"
-                info(f"cloud_enum → '{keyword}' (AWS/Azure/GCP public varlıklar)")
-                run_cmd(f"cloud_enum -k {keyword} -k {tgt} -l {cf}",
-                        timeout=T["cloud_enum"], log=self.log, label="cloud_enum", retries=0)
-            else:
-                sub("cloud_enum not found — bulut varlık keşfi atlandı")
-        elif _perf(self.cfg, "cloud_recon", True) and self.is_ip:
-            sub("cloud_enum atlandı (IP hedefi — marka/keyword gerektirir)")
-
         self.summary["stage1"] = {"status": "done", "target_ip": target_ip or "unknown", "waf_fingerprint": self.waf_fingerprint}
         checkpoint(self._cp("stage1_done"), [tgt], "stage1")
 
@@ -1454,106 +1402,9 @@ class OneAttackPipeline:
             lines.insert(0, tgt)
             write_lines(raw_f, lines)
         final = [l.strip() for l in raw_f.read_text(errors="ignore").splitlines() if l.strip()]
-
-        # ── Aktif DNS: brute-force (puredns/massdns) + permütasyon (alterx/dnsgen) ──
-        active = self._active_dns_enum(tgt, d, final)
-        if active:
-            merged = list(dict.fromkeys(final + active))
-            gained = len(merged) - len(final)
-            final = merged
-            write_lines(raw_f, final)
-            ok(f"Aktif DNS: +{gained:,} yeni subdomain (toplam {len(final):,})")
-
         n = checkpoint(self._cp("stage2_subdomains"), final, "subdomains")
         info(f"Total unique subdomains: {n:,}")
         self.summary["stage2"] = {"status": "done", "count": n}
-
-    def _active_dns_enum(self, tgt: str, d: Path, passive: list) -> list:
-        """Aktif DNS keşfi: puredns/massdns ile kelime listesi brute-force +
-        alterx/dnsgen ile permütasyon üretip çözümleme. Yalnızca çözülen (canlı)
-        subdomain'leri döndürür. Araç kurulu değilse ilgili adım atlanır."""
-        resolved = []
-        wl  = (_cfg_get(self.cfg, "tools", "dns_wordlist", default="") or "").strip()
-        res = (_cfg_get(self.cfg, "tools", "resolvers",    default="") or "").strip()
-
-        def _puredns_resolve(candidates_file: Path, label: str) -> list:
-            """puredns resolve → yoksa massdns'e düş. Çözülen host'ları döndürür."""
-            out_f = d / f"{label}_resolved.txt"
-            if tool_exists("puredns"):
-                rflag = f" -r {res}" if res and Path(res).exists() else ""
-                run_cmd(f"puredns resolve {candidates_file}{rflag} -q --write {out_f}",
-                        timeout=T["puredns"], log=self.log, label=f"puredns-{label}", retries=0)
-            elif tool_exists("massdns") and res and Path(res).exists():
-                raw = d / f"{label}_massdns.txt"
-                run_cmd(f"massdns -r {res} -t A -o S -w {raw} {candidates_file}",
-                        timeout=T["massdns"], log=self.log, label=f"massdns-{label}", retries=0)
-                if raw.exists():
-                    hosts = set()
-                    for ln in raw.read_text(errors="replace").splitlines():
-                        h = ln.split(" ", 1)[0].rstrip(".")
-                        if h:
-                            hosts.add(h)
-                    write_lines(out_f, sorted(hosts))
-            else:
-                return []
-            if DRY_RUN:
-                return [f"dev.{tgt}", f"staging.{tgt}"]
-            return [l.strip() for l in out_f.read_text(errors="ignore").splitlines()] if out_f.exists() else []
-
-        # 1) Kelime listesi brute-force: <word>.<tgt> adaylarını üret → çözümle
-        if _perf(self.cfg, "active_dns_brute", True):
-            if (tool_exists("puredns") or tool_exists("massdns")) and wl and (Path(wl).exists() or DRY_RUN):
-                info(f"Aktif DNS brute-force (puredns/massdns) — kelime listesi: {Path(wl).name}")
-                cand = d / "brute_candidates.txt"
-                try:
-                    words = Path(wl).read_text(errors="replace").splitlines() if Path(wl).exists() else ["dev", "staging", "test"]
-                    write_lines(cand, [f"{w.strip()}.{tgt}" for w in words if w.strip() and not w.startswith("#")])
-                    resolved += _puredns_resolve(cand, "brute")
-                except Exception as e:
-                    warn(f"DNS brute hazırlık hatası: {e}")
-            else:
-                sub("Aktif DNS brute atlandı (puredns/massdns yok ya da dns_wordlist tanımsız)")
-
-        # 2) Permütasyon: bulunan subdomain'lerden yeni varyasyonlar üret → çözümle
-        if _perf(self.cfg, "dns_permutation", True) and passive:
-            perm = d / "permutations.txt"
-            base_in = d / "perm_input.txt"
-            write_lines(base_in, passive)
-            if tool_exists("alterx"):
-                info("DNS permütasyon (alterx)")
-                run_cmd(f"alterx -l {base_in} -o {perm}",
-                        timeout=T["alterx"], log=self.log, label="alterx", retries=0)
-            elif tool_exists("dnsgen"):
-                info("DNS permütasyon (dnsgen)")
-                run_cmd(f"cat {base_in} | dnsgen - > {perm}",
-                        timeout=T["dnsgen"], log=self.log, label="dnsgen", retries=0)
-            else:
-                sub("Permütasyon atlandı (alterx/dnsgen yok)")
-            if perm.exists() and perm.stat().st_size > 0:
-                resolved += _puredns_resolve(perm, "perm")
-
-        # yalnızca hedef kapsamındaki (subdomain'i olan) sonuçları tut
-        t = tgt.lower()
-        return [h for h in dict.fromkeys(resolved)
-                if h and (h.lower() == t or h.lower().endswith("." + t))]
-
-    def _nmap_web_ports(self) -> list:
-        """stage1 nmap.txt çıktısından açık web (http/https) portlarını çıkarır.
-        Bu portlar httpx taramasına dinamik olarak eklenir (standart dışı web
-        servislerinin — ör. 7001, 5601 — canlı host tespitine girmesi için)."""
-        nmap_txt = self.out / "01_oneattack" / "nmap.txt"
-        if DRY_RUN:
-            return ["7001", "5601"]
-        if not nmap_txt.exists():
-            return []
-        ports = []
-        port_re = re.compile(r'^\s*(\d{1,5})/tcp\s+open\s+(\S+)')
-        web_re  = re.compile(r'http|https|web|ssl|proxy', re.I)
-        for ln in nmap_txt.read_text(errors="replace").splitlines():
-            m = port_re.match(strip_ansi(ln))
-            if m and web_re.search(m.group(2)):
-                ports.append(m.group(1))
-        return list(dict.fromkeys(ports))
 
     # ── Stage 3 ───────────────────────────────────────────────────────────────
     def stage3_alive(self):
@@ -1584,24 +1435,12 @@ class OneAttackPipeline:
         json_out = d / "httpx_full.json"
         headers = pick_header_strategy(self.target, self.cfg)
         # v6.5: -favicon, -hash eklendi
-        # Standart web portlarına ek olarak stage1 nmap'te bulunan açık web portlarını da tara
-        base_ports = ["80", "443", "8080", "8443", "8000", "8888", "9090", "3000", "5000"]
-        if _perf(self.cfg, "feed_portscan_to_httpx", True):
-            extra = self._nmap_web_ports()
-            new_ports = [p for p in extra if p not in base_ports]
-            if new_ports:
-                info(f"httpx portlarına stage1 nmap'ten eklendi: {', '.join(new_ports)}")
-            base_ports += new_ports
-        ports_arg = ",".join(dict.fromkeys(base_ports))
-        # v6.5: -rate-limit merkezi config'den (WAF/ban koruması)
-        rl = int(_cfg_get(self.cfg, "settings", "rate_limit", default=0) or 0)
-        rate_arg = f"-rate-limit {max(rl, 1) * 15} " if rl else ""
         httpx_cmd = (
             f"httpx -l {sub_file} -no-color "
             f"-threads {threads} -timeout 20 -retries 2 -follow-redirects "
             f"-status-code -title -tech-detect -ip -server -content-length -response-time "
-            f"-favicon -hash md5 {rate_arg}"
-            f"-ports {ports_arg} "
+            f"-favicon -hash md5 "
+            f"-ports 80,443,8080,8443,8000,8888,9090,3000,5000 "
             + _hdr_args_httpx(headers)
             + f" -json -o {json_out}"
         )
@@ -1710,8 +1549,7 @@ class OneAttackPipeline:
                     f"-concurrency {conc}" if "-concurrency" in kh else "",
                     "-timeout 15" if "-timeout" in kh else "",
                 ]))
-                depth = int(_perf(self.cfg, "crawl_depth", 5)) if _perf(self.cfg, "deep_crawl", True) else 2
-                run_cmd(f"katana -list {kin} -d {depth} {flags} -o {f_kat}",
+                run_cmd(f"katana -list {kin} -d 5 {flags} -o {f_kat}",
                         timeout=T["katana"], log=self.log, label="katana", retries=2, retry_delay=8)
                 if not f_kat.exists() or f_kat.stat().st_size == 0:
                     run_cmd(f"katana -list {kin} -d 3 -silent -o {f_kat}",
@@ -1804,20 +1642,11 @@ class OneAttackPipeline:
         rate = int(_cfg_get(self.cfg, "settings", "rate_limit", default=100)) * 10
         rate = min(max(rate, 1000), 10000)
 
-        # performance.full_port_scan: false → yalnızca en yaygın portlar taranır (hızlı)
-        full = bool(_perf(self.cfg, "full_port_scan", True))
-        top  = int(_perf(self.cfg, "port_scan_top_ports", 1000))
-        naabu_scope = "-p -" if full else f"-top-ports {top}"
-        nmap_scope  = "-p-"  if full else f"--top-ports {top}"
-
         if tool_exists("naabu"):
-            if full:
-                info(f"naabu — full port scan (65535 ports, rate={rate})")
-            else:
-                info(f"naabu — top {top} ports (full_port_scan=false, rate={rate})")
+            info(f"naabu — full port scan (65535 ports, rate={rate})")
             excl = _exclude_ports_arg(self.cfg, "naabu")
             run_cmd(
-                f"naabu -host {ip} {naabu_scope} -rate {rate} -silent{excl} -o {ports_file}",
+                f"naabu -host {ip} -p - -rate {rate} -silent{excl} -o {ports_file}",
                 timeout=T["naabu"], log=self.log, label="naabu", retries=1, retry_delay=5
             )
             # Dry-run: naabu çıktı üretmez → downstream komutları göstermek için
@@ -1830,7 +1659,7 @@ class OneAttackPipeline:
             tmp = d / "_nmap_fast.txt"
             excl = _exclude_ports_arg(self.cfg, "nmap")
             run_cmd(
-                f"nmap {nmap_scope} --min-rate 1500 -T4 -Pn --open{excl} {ip} -oG {tmp}",
+                f"nmap -p- --min-rate 1500 -T4 -Pn --open{excl} {ip} -oG {tmp}",
                 timeout=T["nmap"], log=self.log, label="nmap-fast", retries=1, retry_delay=5
             )
             # grep'able çıktıdan portları çıkar → naabu formatına normalize et
@@ -1897,14 +1726,11 @@ class OneAttackPipeline:
         nmap_xml = d / "nmap_services.xml"
         # KATANA Faz 2: yetkili vuln taraması ~ nmap NSE (vulners + vuln kategorisi)
         # → CVE + CVSS v3.1 skorları. config settings.vuln_scan ile kapatılabilir.
-        vuln = bool(_perf(self.cfg, "vuln_scan", True))
-        os_det = bool(_perf(self.cfg, "os_detection", True))
+        vuln = bool(_cfg_get(self.cfg, "settings", "vuln_scan", default=True))
         script_arg = " --script vulners,vuln" if vuln else " -sC"
-        o_arg = " -O" if os_det else ""
-        info(f"nmap deep scan on {len(ports)} open ports "
-             f"(-sV{' +vuln/CVSS' if vuln else ' -sC'}{' -O' if os_det else ''})")
+        info(f"nmap deep scan on {len(ports)} open ports (-sV{' +vuln/CVSS' if vuln else ' -sC'} -O)")
         run_cmd(
-            f"nmap -sV{script_arg}{o_arg} -T4 -Pn -p {port_csv} {ip} -oN {nmap_txt} -oX {nmap_xml}",
+            f"nmap -sV{script_arg} -O -T4 -Pn -p {port_csv} {ip} -oN {nmap_txt} -oX {nmap_xml}",
             timeout=T["nmap"], log=self.log, label="nmap-deep", retries=1, retry_delay=5
         )
         # Rapor bu dosyayı 01_oneattack/nmap.txt'ten okuyor → daha zengin sonucu oraya kopyala
@@ -1917,9 +1743,7 @@ class OneAttackPipeline:
         # ── 3) searchsploit ile CVE / exploit eşleme (nmap XML'den) ───────────
         exploit_count = 0
         ss_txt = d / "searchsploit.txt"
-        if not _perf(self.cfg, "searchsploit", True):
-            sub("searchsploit devre dışı (performance.searchsploit=false)")
-        elif tool_exists("searchsploit"):
+        if tool_exists("searchsploit"):
             if DRY_RUN or (nmap_xml.exists() and nmap_xml.stat().st_size > 0):
                 info("searchsploit — nmap servis versiyonlarını Exploit-DB ile eşliyor")
                 _, out = run_cmd(
@@ -1941,41 +1765,11 @@ class OneAttackPipeline:
             sub("searchsploit not found (exploitdb paketi) — CVE eşleme atlandı")
 
         # ── 4) UDP top-ports taraması (SNMP/DNS/NTP/IKE dış ağda kritik) ──────
-        if _perf(self.cfg, "udp_scan", True):
-            udp_services = self._udp_scan(ip, d)
-        else:
-            sub("UDP taraması devre dışı (performance.udp_scan=false)")
-            udp_services = []
+        udp_services = self._udp_scan(ip, d)
 
         # ── 5) Servise özel enumeration (açık porta göre koşullu) ─────────────
         services = self._parse_open_services(nmap_txt, ports) + udp_services
-
-        # Tam port taramasında bulunan web servislerini canlı-host listesine ekle →
-        # stage7 (nuclei/ffuf) standart dışı web portlarını (ör. 9000, 7001) da kapsar.
-        if _perf(self.cfg, "feed_portscan_to_httpx", True):
-            web_urls = []
-            for s in services:
-                p = s.get("port", "")
-                svc = s.get("service", "")
-                if "http" in svc or "web" in svc or p in ("80", "443", "8080", "8443", "8000", "8888", "9090", "3000", "5000"):
-                    scheme = "https" if ("https" in svc or "ssl" in svc or p in ("443", "8443")) else "http"
-                    web_urls.append(f"{scheme}://{ip}:{p}")
-            if web_urls:
-                acp = self._cp("stage3_alive")
-                existing = ([l.strip() for l in acp.read_text(errors="ignore").splitlines() if l.strip()]
-                            if acp.exists() else [])
-                merged = list(dict.fromkeys(existing + web_urls))
-                gained = len(merged) - len(existing)
-                if gained:
-                    write_lines(acp, merged)
-                    ok(f"Port taramasından canlı-host listesine +{gained} web servisi eklendi "
-                       f"(stage7 kapsayacak)")
-
-        if _perf(self.cfg, "service_modules", True):
-            modules_run = self._run_service_modules(ip, d, services)
-        else:
-            sub("Servise özel enum modülleri devre dışı (performance.service_modules=false)")
-            modules_run = []
+        modules_run = self._run_service_modules(ip, d, services)
 
         checkpoint(self._cp("stage6_done"),
                    [f"ports:{len(ports)}", f"udp:{len(udp_services)}",
@@ -2090,9 +1884,7 @@ class OneAttackPipeline:
                 port = s["port"]
                 scheme = "https" if ("https" in s["service"] or port in ("443", "8443")) else "http"
                 base = f"{scheme}://{ip}:{port}"
-                if not _perf(self.cfg, "nikto", True):
-                    sub("nikto devre dışı (performance.nikto=false)")
-                elif tool_exists("nikto"):
+                if tool_exists("nikto"):
                     info(f"nikto → {base}")
                     of = d / f"enum_nikto_{port}.txt"
                     run_cmd(f"nikto -h {base} -maxtime 300 -ask no -nointeractive -o {of} -Format txt",
@@ -2100,9 +1892,7 @@ class OneAttackPipeline:
                     _record("web/nikto", "nikto", of, base)
                 else:
                     sub("nikto not found — web zafiyet taraması atlandı")
-                if not _perf(self.cfg, "gobuster", True):
-                    sub("gobuster devre dışı (performance.gobuster=false)")
-                elif tool_exists("gobuster") and (DRY_RUN or (wl and Path(wl).exists())):
+                if tool_exists("gobuster") and (DRY_RUN or (wl and Path(wl).exists())):
                     info(f"gobuster dir → {base}")
                     of = d / f"enum_gobuster_{port}.txt"
                     run_cmd(f"gobuster dir -u {base} -w {wl} -q -t 30 -k --no-error -o {of}",
@@ -2131,9 +1921,7 @@ class OneAttackPipeline:
 
         # ── SNMP (snmpwalk + onesixtyone) ─────────────────────────────────────
         if _svc_ports("snmp"):
-            if not _perf(self.cfg, "snmp_brute", True):
-                sub("onesixtyone SNMP brute devre dışı (performance.snmp_brute=false)")
-            elif tool_exists("onesixtyone"):
+            if tool_exists("onesixtyone"):
                 info(f"onesixtyone → {ip} (SNMP community brute)")
                 of = d / "enum_snmp_onesixtyone.txt"
                 run_cmd(f"onesixtyone {ip} public private manager",
@@ -2423,9 +2211,7 @@ class OneAttackPipeline:
 
         # v6.8: web olmayan IP hedefleri için nmap açık port / servis bulguları
         port_cnt = svuln_cnt = exploit_cnt = cvss_cnt = 0
-        nuclei_cnt = ffuf_cnt = 0
         cvss_by = {}
-        nuclei_by = {}
         try:
             import report_builder as _rb
             _nm = _rb._parse_nmap(self.out)
@@ -2435,13 +2221,9 @@ class OneAttackPipeline:
             _cv = _rb._parse_cvss(self.out)
             cvss_cnt = len(_cv.get("findings", []))
             cvss_by  = _cv.get("by_severity", {})
-            _dw = _rb._parse_deepweb(self.out)
-            nuclei_cnt = len(_dw.get("nuclei", []))
-            nuclei_by  = _dw.get("nuclei_by_sev", {})
-            ffuf_cnt   = len(_dw.get("ffuf", []))
         except Exception:
             pass
-        if port_cnt or svuln_cnt or exploit_cnt or cvss_cnt or nuclei_cnt or ffuf_cnt:
+        if port_cnt or svuln_cnt or exploit_cnt or cvss_cnt:
             print(f"\n{C.RED}{C.BOLD}  ⚠  FINDINGS SUMMARY{C.RESET}")
             if port_cnt:
                 print(f"  {C.RED}Open Ports       : {port_cnt}{C.RESET}")
@@ -2454,115 +2236,7 @@ class OneAttackPipeline:
                 print(f"  {C.RED}Service Vulns    : {svuln_cnt}  (nmap NSE){C.RESET}")
             if exploit_cnt:
                 print(f"  {C.RED}Exploit Matches  : {exploit_cnt}  (searchsploit){C.RESET}")
-            if nuclei_cnt:
-                nsev = " | ".join(f"{s.upper()}:{len(nuclei_by.get(s, []))}"
-                                  for s in ["critical","high","medium","low","info"]
-                                  if nuclei_by.get(s))
-                print(f"  {C.RED}Nuclei Findings  : {nuclei_cnt}  [{nsev}]{C.RESET}")
-            if ffuf_cnt:
-                print(f"  {C.RED}Ffuf Discoveries : {ffuf_cnt}  (dizin/parametre){C.RESET}")
             print()
-
-    # ══════════════════════════════════════════════════════════════════════════
-    # Stage 7 — Derin Web Analizi  (tüm hedefler: nuclei + ffuf + trufflehog)
-    # ══════════════════════════════════════════════════════════════════════════
-    def stage7_deep_web(self):
-        if _INT.hard():
-            return
-        stage(7, "Deep Web Analysis (nuclei / ffuf / secrets)")
-        d = self.out / "07_deepweb"
-        d.mkdir(parents=True, exist_ok=True)
-
-        alive_cp = self._cp("stage3_alive")
-        alive = ([l.strip() for l in alive_cp.read_text(errors="ignore").splitlines() if l.strip()]
-                 if alive_cp.exists() else [])
-        if not alive and not DRY_RUN:
-            sub("Canlı web host yok — derin web analizi atlandı")
-            self.summary["stage7"] = {"status": "skipped", "reason": "no_alive"}
-            return
-        alive_file = d / "alive_web.txt"
-        write_lines(alive_file, alive or [f"https://{self.target}"])
-        results = {}
-
-        # ── 1) nuclei — template tabanlı zafiyet / yanlış konfigürasyon taraması ──
-        if _perf(self.cfg, "nuclei", True):
-            if tool_exists("nuclei"):
-                sev = (_cfg_get(self.cfg, "tools", "nuclei_severity",
-                                default="low,medium,high,critical") or "").strip()
-                sev_arg = f" -severity {sev}" if sev else ""
-                rl = int(_cfg_get(self.cfg, "settings", "rate_limit", default=0) or 0)
-                rl_arg = f" -rate-limit {max(rl, 1) * 15}" if rl else ""
-                nf = d / "nuclei.txt"
-                njson = d / "nuclei.jsonl"
-                info(f"nuclei — {len(alive) or 1} canlı host taranıyor{(' ['+sev+']') if sev else ''}")
-                run_cmd(f"nuclei -l {alive_file}{sev_arg}{rl_arg} -silent "
-                        f"-o {nf} -jsonl -je {njson}",
-                        timeout=T["nuclei"], log=self.log, label="nuclei", retries=0)
-                cnt = 0
-                if nf.exists():
-                    cnt = sum(1 for _ in nf.read_text(errors="replace").splitlines() if _.strip())
-                ok(f"nuclei: {cnt} bulgu → {nf.name}")
-                results["nuclei"] = {"findings": cnt, "file": str(nf)}
-            else:
-                sub("nuclei not found — template zafiyet taraması atlandı")
-        else:
-            sub("nuclei devre dışı (performance.nuclei=false)")
-
-        # ── 2) ffuf — dizin + parametre fuzzing ───────────────────────────────
-        if _perf(self.cfg, "ffuf", True):
-            if tool_exists("ffuf"):
-                threads = int(_cfg_get(self.cfg, "tools", "ffuf_threads", default=40))
-                dir_wl = (_cfg_get(self.cfg, "tools", "wordlist", default="") or "").strip()
-                par_wl = (_cfg_get(self.cfg, "tools", "param_wordlist", default="") or "").strip()
-                # 2a) İlk birkaç canlı web host'ta dizin fuzzing
-                if dir_wl and (Path(dir_wl).exists() or DRY_RUN):
-                    for i, u in enumerate((alive or [f"https://{self.target}"])[:3]):
-                        of = d / f"ffuf_dir_{i}.json"
-                        info(f"ffuf dir → {u}")
-                        run_cmd(f"ffuf -u {u.rstrip('/')}/FUZZ -w {dir_wl} -t {threads} "
-                                f"-mc 200,204,301,302,307,401,403 -of json -o {of} -s",
-                                timeout=T["ffuf"], log=self.log, label=f"ffuf-dir-{i}", retries=0)
-                else:
-                    sub("ffuf dizin fuzzing atlandı (tools.wordlist tanımsız)")
-                # 2b) Parametreli URL'lerde gizli HTTP parametre keşfi
-                params_cp = self.out / "05_categorized" / "params.txt"
-                if par_wl and (Path(par_wl).exists() or DRY_RUN) and (params_cp.exists() or DRY_RUN):
-                    seed = None
-                    if params_cp.exists():
-                        for ln in params_cp.read_text(errors="ignore").splitlines():
-                            if ln.strip():
-                                seed = ln.strip().split("?", 1)[0]
-                                break
-                    seed = seed or (alive[0] if alive else f"https://{self.target}")
-                    of = d / "ffuf_params.json"
-                    info(f"ffuf parametre fuzzing → {seed}")
-                    run_cmd(f"ffuf -u {seed}?FUZZ=test -w {par_wl} -t {threads} "
-                            f"-mc 200 -ac -of json -o {of} -s",
-                            timeout=T["ffuf"], log=self.log, label="ffuf-params", retries=0)
-                results["ffuf"] = {"note": "dir+param fuzzing"}
-            else:
-                sub("ffuf not found — fuzzing atlandı")
-        else:
-            sub("ffuf devre dışı (performance.ffuf=false)")
-
-        # ── 3) trufflehog — toplanan URL/JS içinden sızmış secret taraması ─────
-        if _perf(self.cfg, "secret_scan", True):
-            if tool_exists("trufflehog"):
-                sf = d / "secrets.txt"
-                info("trufflehog — canlı host yanıtlarında secret taraması")
-                run_cmd(f"trufflehog --no-update filesystem {self.out / '04_urls'} "
-                        f"--results=verified,unknown",
-                        out_file=sf, timeout=T["trufflehog"], label="trufflehog",
-                        log=self.log, retries=0)
-                results["trufflehog"] = {"file": str(sf) if sf.exists() else ""}
-            else:
-                sub("trufflehog not found — secret taraması atlandı")
-        else:
-            sub("secret taraması devre dışı (performance.secret_scan=false)")
-
-        checkpoint(self._cp("stage7_done"),
-                   [f"{k}:{v}" for k, v in results.items()], "deep_web")
-        self.summary["stage7"] = {"status": "done", "target": self.target, "modules": results}
 
     # ── Stage 0 — URL seed ────────────────────────────────────────────────────
     def stage0_seed_urls(self):
@@ -2607,16 +2281,15 @@ class OneAttackPipeline:
             1: self.stage1_oneattack,      2: self.stage2_subdomains,
             3: self.stage3_alive,      4: self.stage4_urls,
             5: self.stage5_categorise, 6: self.stage6_service_enum,
-            7: self.stage7_deep_web,
         }
         if self.url_targets:
             if (not self.resume or not self._cp_ok("stage1_done")) and (not stages or 1 in stages):
                 self.stage1_oneattack()
             if not self.resume or not self._cp_ok("stage3_alive"):
                 self.stage0_seed_urls()
-            run_stages = stages or [4, 5, 7]
+            run_stages = stages or [4, 5]
         else:
-            run_stages = stages or list(range(1, 8))
+            run_stages = stages or list(range(1, 7))
         try:
             for n in run_stages:
                 if _INT.hard():
@@ -2680,7 +2353,7 @@ def main():
     p.add_argument("-U", "--url-file",  dest="url_file", metavar="FILE")
     p.add_argument("--single",          dest="single", metavar="TARGET")
     p.add_argument("-s", "--stages",    nargs="+", type=int)
-    for i in range(1, 8):
+    for i in range(1, 7):
         p.add_argument(f"--stage{i}", action="store_true", help=f"Run only stage {i}")
     p.add_argument("--resume",          action="store_true")
     p.add_argument("--no-legal",        action="store_true")
@@ -2689,34 +2362,6 @@ def main():
     p.add_argument("--no-host-discovery", action="store_true", dest="no_host_disc",
                    help="CIDR hedeflerini canlı host'lara genişletme (nmap -sn ping sweep'i atla)")
     p.add_argument("--config",          default=str(CFG_FILE))
-
-    # ── Performans profilleri (uzun süren taramaları aç/kapa) ──────────────────
-    perf = p.add_argument_group("Performans (uzun süren taramalar)")
-    perf.add_argument("--fast", action="store_true",
-                      help="Hızlı profil: tam port taraması, UDP, OS tespiti, vuln NSE, "
-                           "nikto, gobuster ve derin crawl kapatılır.")
-    perf.add_argument("--thorough", "--full", action="store_true", dest="thorough",
-                      help="Kapsamlı profil: tüm uzun süren taramalar açılır.")
-    # Granüler ezmeler (config'i ve profili ezer)
-    perf.add_argument("--no-full-ports",  action="store_true", help="Tam 65535 port taraması yerine top-ports")
-    perf.add_argument("--full-ports",     action="store_true", help="Tam 65535 port taramasını zorla")
-    perf.add_argument("--no-udp",         action="store_true", help="UDP taramasını atla")
-    perf.add_argument("--no-vuln",        action="store_true", help="nmap NSE vulners/vuln (CVE/CVSS) atla")
-    perf.add_argument("--no-os",          action="store_true", help="nmap -O OS tespitini atla")
-    perf.add_argument("--no-searchsploit",action="store_true", help="Exploit-DB eşlemeyi atla")
-    perf.add_argument("--no-service-enum",action="store_true", help="Servise özel enum modüllerini atla")
-    perf.add_argument("--no-nikto",       action="store_true", help="nikto web taramasını atla")
-    perf.add_argument("--no-gobuster",    action="store_true", help="gobuster dizin brute atla")
-    perf.add_argument("--no-snmp-brute",  action="store_true", help="onesixtyone SNMP brute atla")
-    perf.add_argument("--no-crawl",       action="store_true", help="katana derin crawl yerine sığ (derinlik 2)")
-    perf.add_argument("--no-active-dns",  action="store_true", help="puredns/massdns + alterx/dnsgen aktif DNS keşfini atla")
-    perf.add_argument("--no-nuclei",      action="store_true", help="nuclei template zafiyet taramasını atla")
-    perf.add_argument("--no-ffuf",        action="store_true", help="ffuf parametre/dizin fuzzing atla")
-    perf.add_argument("--no-secret-scan", action="store_true", help="trufflehog secret taramasını atla")
-    perf.add_argument("--no-cloud-recon", action="store_true", help="cloud_enum bulut varlık keşfini atla")
-    perf.add_argument("--top-ports",      type=int, metavar="N",
-                      help="Tam tarama kapalıyken taranacak TCP top-port sayısı (varsayılan 1000)")
-
     args = p.parse_args()
 
     global DRY_RUN
@@ -2725,47 +2370,6 @@ def main():
         print(f"{C.YELLOW}{C.BOLD}  ⚙  DRY-RUN modu — hiçbir tarama gerçekten çalıştırılmayacak.{C.RESET}")
 
     cfg = load_config(Path(args.config))
-
-    # ── Performans profillerini / CLI ezmelerini uygula ────────────────────────
-    perf_cfg = cfg.setdefault("performance", {})
-    if args.fast and args.thorough:
-        err("--fast ve --thorough birlikte kullanılamaz"); sys.exit(1)
-    if args.fast:
-        perf_cfg.update({
-            "full_port_scan": False, "udp_scan": False, "os_detection": False,
-            "vuln_scan": False, "nikto": False, "gobuster": False,
-            "deep_crawl": False, "active_dns_brute": False, "dns_permutation": False,
-            "cloud_recon": False, "nuclei": False, "ffuf": False, "secret_scan": False,
-        })
-        info("Performans profili: --fast (uzun süren taramalar kısıldı)")
-    if args.thorough:
-        perf_cfg.update({
-            "full_port_scan": True, "udp_scan": True, "os_detection": True,
-            "vuln_scan": True, "searchsploit": True, "service_modules": True,
-            "nikto": True, "gobuster": True, "snmp_brute": True, "deep_crawl": True,
-            "active_dns_brute": True, "dns_permutation": True, "cloud_recon": True,
-            "nuclei": True, "ffuf": True, "secret_scan": True,
-        })
-        info("Performans profili: --thorough (tüm taramalar açık)")
-    # Granüler ezmeler — profilden sonra uygulanır (öncelik CLI'da)
-    if args.no_full_ports:   perf_cfg["full_port_scan"] = False
-    if args.full_ports:      perf_cfg["full_port_scan"] = True
-    if args.no_udp:          perf_cfg["udp_scan"] = False
-    if args.no_vuln:         perf_cfg["vuln_scan"] = False
-    if args.no_os:           perf_cfg["os_detection"] = False
-    if args.no_searchsploit: perf_cfg["searchsploit"] = False
-    if args.no_service_enum: perf_cfg["service_modules"] = False
-    if args.no_nikto:        perf_cfg["nikto"] = False
-    if args.no_gobuster:     perf_cfg["gobuster"] = False
-    if args.no_snmp_brute:   perf_cfg["snmp_brute"] = False
-    if args.no_crawl:        perf_cfg["deep_crawl"] = False
-    if args.no_active_dns:   perf_cfg["active_dns_brute"] = False; perf_cfg["dns_permutation"] = False
-    if args.no_nuclei:       perf_cfg["nuclei"] = False
-    if args.no_ffuf:         perf_cfg["ffuf"] = False
-    if args.no_secret_scan:  perf_cfg["secret_scan"] = False
-    if args.no_cloud_recon:  perf_cfg["cloud_recon"] = False
-    if args.top_ports:       perf_cfg["port_scan_top_ports"] = int(args.top_ports)
-
     default_scheme = (_cfg_get(cfg, "settings", "default_scheme", default="https") or "https").strip()
 
     url_targets = []
@@ -2786,7 +2390,7 @@ def main():
     url_targets = [u for u in url_targets if u]
     url_targets = list(dict.fromkeys(url_targets))
 
-    stage_flags = [i for i in range(1, 8) if getattr(args, f"stage{i}")]
+    stage_flags = [i for i in range(1, 7) if getattr(args, f"stage{i}")]
     if stage_flags and args.stages:
         stages = sorted(set(stage_flags + list(args.stages)))
     elif stage_flags:

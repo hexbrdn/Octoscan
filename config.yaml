@@ -31,49 +31,6 @@ tools:
   ffuf_threads: 40
   wordlist: "/usr/share/seclists/Discovery/Web-Content/raft-medium-directories.txt"
   fallback_wordlist: "/usr/share/seclists/Discovery/Web-Content/common.txt"
-  # Aktif DNS brute-force + parametre fuzzing için ek kelime listeleri / kaynaklar
-  dns_wordlist: "/usr/share/seclists/Discovery/DNS/subdomains-top1million-5000.txt"
-  resolvers: "/usr/share/seclists/Miscellaneous/dns-resolvers.txt"
-  param_wordlist: "/usr/share/seclists/Discovery/Web-Content/burp-parameter-names.txt"
-  nuclei_severity: "low,medium,high,critical"   # nuclei -severity filtresi
-
-# ╔══════════════════════════════════════════════════════════════╗
-# ║  ⏱  Performans / Uzun süren taramalar (opsiyonel açık-kapa)     ║
-# ╠══════════════════════════════════════════════════════════════╣
-# ║  Uzun süren taramaları buradan kapatabilirsiniz. CLI'dan       ║
-# ║  --fast (hepsini kısar) / --thorough (hepsini açar) ya da       ║
-# ║  granüler --no-full-ports, --no-udp, --no-vuln … ile geçici     ║
-# ║  olarak ezebilirsiniz. CLI bayrakları config'i ezer.            ║
-# ╚══════════════════════════════════════════════════════════════╝
-performance:
-  # stage6 — tüm 65535 portu tara (naabu -p- / nmap -p-). ÇOK uzun sürebilir.
-  # false → yalnızca en yaygın portlar (port_scan_top_ports) taranır.
-  full_port_scan:        true
-  port_scan_top_ports:   1000     # full_port_scan=false iken taranacak TCP port sayısı
-  # stage1 — hedef başına hızlı ön nmap taraması (top-ports).
-  initial_nmap:          true
-  initial_nmap_top_ports: 1000
-  # stage6 derin nmap seçenekleri
-  os_detection:          true     # nmap -O (OS parmak izi — root/yavaş olabilir)
-  vuln_scan:             true     # nmap NSE vulners,vuln (CVE + CVSS v3.1). Yavaş.
-  searchsploit:          true     # nmap XML → Exploit-DB eşleme
-  udp_scan:              true     # nmap -sU UDP taraması (çok yavaş). udp_top_ports ile sınırlı.
-  # servise özel enumeration modülleri (nikto/gobuster/smb/snmp/ssl/…)
-  service_modules:       true     # ana anahtar — false ise tüm alt modüller atlanır
-  nikto:                 true     # web zafiyet taraması (yavaş)
-  gobuster:              true     # dizin brute-force (yavaş, wordlist gerektirir)
-  snmp_brute:            true     # onesixtyone SNMP community brute
-  # URL keşfi (katana) tarama derinliği
-  deep_crawl:            true     # false → sığ tarama (derinlik 2)
-  crawl_depth:           5
-  # ── Yeni yetenekler (opsiyonel; araç kurulu değilse otomatik atlanır) ────────
-  active_dns_brute:      true     # stage2: puredns/massdns ile DNS brute-force
-  dns_permutation:       true     # stage2: alterx/dnsgen ile permütasyon + çözümleme
-  cloud_recon:           true     # stage1: cloud_enum ile S3/Azure/GCP varlık keşfi
-  feed_portscan_to_httpx: true    # stage3: stage1 nmap'te bulunan web portlarını httpx'e besle
-  nuclei:                true     # stage7: template tabanlı zafiyet taraması
-  ffuf:                  true     # stage7: parametre/dizin fuzzing
-  secret_scan:           true     # stage7: trufflehog ile sızmış anahtar/secret taraması
 
 output:
   format: ["json", "html", "markdown", "xml"]
