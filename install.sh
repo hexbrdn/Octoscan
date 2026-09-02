@@ -61,7 +61,9 @@ apt_pkgs=(
   git curl wget unzip p7zip-full
   python3 python3-pip python3-venv python3-dev python3-setuptools
   ruby ruby-dev rubygems
-  nmap masscan dirb whois dnsutils
+  nmap masscan dirb whois dnsutils fping
+  exploitdb
+  nikto smbmap enum4linux enum4linux-ng snmp onesixtyone nfs-common ssh-audit sslscan ike-scan
   libpcap-dev build-essential libssl-dev libffi-dev
   libxml2-dev libxslt1-dev zlib1g-dev
   chromium
@@ -205,8 +207,8 @@ go_install "github.com/OJ/gobuster/v3@latest"
 go_install "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest"
 go_install "github.com/projectdiscovery/httpx/cmd/httpx@latest"
 go_install "github.com/projectdiscovery/naabu/v2/cmd/naabu@latest"
-go_install "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest"
 go_install "github.com/projectdiscovery/katana/cmd/katana@latest"
+go_install "github.com/sensepost/gowitness@latest"
 go_install "github.com/projectdiscovery/dnsx/cmd/dnsx@latest"
 go_install "github.com/tomnomnom/waybackurls@latest"
 go_install "github.com/tomnomnom/assetfinder@latest"
@@ -214,7 +216,6 @@ go_install "github.com/tomnomnom/gf@latest"
 go_install "github.com/hakluke/hakrawler@latest"
 go_install "github.com/lc/gau/v2/cmd/gau@latest"
 go_install "github.com/ffuf/ffuf/v2@latest"
-go_install "github.com/hahwul/dalfox/v2@latest"
 go_install "github.com/zricethezav/gitleaks/v8@latest"
 go_install "github.com/0xsha/cloudbrute@latest"
 
@@ -338,14 +339,6 @@ else
     || err "masscan derleme başarısız"
 fi
 
-# ── Nuclei templates ──────────────────────────────────────────
-section "Nuclei Templates"
-if command -v nuclei &>/dev/null; then
-  info "Nuclei templates güncelleniyor (bu biraz sürer)..."
-  nuclei -update-templates >> "$LOG_FILE" 2>&1 && ok "Nuclei templates ✓" \
-    || warn "Nuclei templates güncellenemedi"
-fi
-
 # ── Ruby gems ─────────────────────────────────────────────────
 section "Ruby Gems"
 if command -v gem &>/dev/null; then
@@ -411,7 +404,6 @@ declare -A TOOLS=(
   [gobuster]="gobuster"
   [subfinder]="subfinder"
   [httpx]="httpx"
-  [nuclei]="nuclei"
   [ffuf]="ffuf"
   [amass]="amass"
   [waybackurls]="waybackurls"
@@ -420,13 +412,24 @@ declare -A TOOLS=(
   [gau]="gau"
   [katana]="katana"
   [dnsx]="dnsx"
-  [dalfox]="dalfox"
   [theHarvester]="theHarvester"
   [dirb]="dirb"
   [gitleaks]="gitleaks"
   [sublist3r]="sublist3r"
   [dirsearch]="dirsearch"
   [naabu]="naabu"
+  [searchsploit]="searchsploit"
+  [nikto]="nikto"
+  [smbmap]="smbmap"
+  [enum4linux-ng]="enum4linux-ng"
+  [snmpwalk]="snmpwalk"
+  [onesixtyone]="onesixtyone"
+  [showmount]="showmount"
+  [ssh-audit]="ssh-audit"
+  [sslscan]="sslscan"
+  [fping]="fping"
+  [gowitness]="gowitness"
+  [ike-scan]="ike-scan"
 )
 
 ok_count=0; fail_count=0; fail_list=()

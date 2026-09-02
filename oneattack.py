@@ -113,15 +113,16 @@ def load_config(path=None):
             "rerun_max": 1,
             "rerun_backoff": 0.65,
             "rerun_pause_sec": 6,
+            "udp_top_ports": 50,       # stage6 UDP taramasında taranacak top port sayısı
+            "max_live_hosts": 256,     # host discovery sonrası taranacak azami canlı host
         },
         "api_keys": {},
-        "tools": {
-            # v6.5: yeni alanlar
-            "nuclei_severity": "critical,high,medium",   # boş bırakılırsa filtre yok
-            "nuclei_templates": "",                       # boş = otomatik keşfet
-            "nuclei_excluded_tags": "intrusive,dos",     # gürültülü/tehlikeli taglar
-            "blind_xss_callback": "",                    # ör: https://your.interact.sh
-            "dalfox_custom_payload": "",                 # ör: /root/xss-payloads.txt
+        "tools": {},
+        "scope": {
+            "out_of_scope_ips": [],   # taranmayacak IP/CIDR listesi
+            "exclude_ports":    [],   # port taramalarından hariç tutulacak portlar
+            "max_subdomains":   5000,
+            "max_urls":         100000,
         },
     }
     if not p.exists():
@@ -159,6 +160,9 @@ def setup_logger(log_file):
     return log
 
 def tool_exists(name):
+    # Dry-run: tam komut planını gösterebilmek için tüm araçları "kurulu" say.
+    if DRY_RUN:
+        return True
     return shutil.which(name) is not None
 
 def has_valid_api_key(cfg, key):
@@ -166,79 +170,6 @@ def has_valid_api_key(cfg, key):
     bad = {"", "your_key_here", "change_me", "none", "null",
            "your_shodan_api_key", "your_censys_api_key"}
     return bool(v) and v.strip().lower() not in bad
-
-# ══════════════════════════════════════════════════════════════════════════════
-# v6.5: Nuclei template path discovery
-# ══════════════════════════════════════════════════════════════════════════════
-_NUCLEI_TEMPLATE_CANDIDATES = [
-    "/root/nuclei-templates",
-    "/root/nuclei_templates",
-    Path.home() / "nuclei-templates",
-    Path.home() / ".local" / "share" / "nuclei" / "templates",
-    Path.home() / ".local" / "nuclei-templates",
-    Path("/usr/local/share/nuclei-templates"),
-    Path("/usr/share/nuclei-templates"),
-    Path("/opt/nuclei-templates"),
-]
-
-def discover_nuclei_templates(cfg_override: str = "") -> str:
-    """
-    Returns the best nuclei template path found on the system.
-    Priority: config.yaml > well-known paths > `nuclei -tl` query > empty (use built-in)
-    """
-    # 1. Config override
-    if cfg_override and cfg_override.strip():
-        p = Path(cfg_override.strip())
-        if p.exists() and p.is_dir():
-            ok(f"Nuclei templates (config): {p}")
-            return str(p)
-        else:
-            warn(f"Nuclei template path in config not found: {p} — auto-detecting")
-
-    # 2. Well-known paths
-    for candidate in _NUCLEI_TEMPLATE_CANDIDATES:
-        p = Path(candidate)
-        if p.exists() and p.is_dir():
-            # validate: at least a few .yaml files inside
-            yamls = list(p.rglob("*.yaml"))[:5]
-            if yamls:
-                ok(f"Nuclei templates found: {p} ({len(list(p.rglob('*.yaml'))):,} templates)")
-                return str(p)
-
-    # 3. Ask nuclei itself
-    try:
-        r = subprocess.run(
-            ["nuclei", "-tl"],
-            capture_output=True, text=True, timeout=15
-        )
-        out = (r.stdout or "") + (r.stderr or "")
-        for line in out.splitlines():
-            line = line.strip()
-            if "/" in line and Path(line).exists() and Path(line).is_dir():
-                ok(f"Nuclei templates (nuclei -tl): {line}")
-                return line
-    except Exception:
-        pass
-
-    # 4. find command fallback
-    try:
-        r = subprocess.run(
-            ["find", "/root", str(Path.home()), "/opt", "/usr",
-             "-maxdepth", "6", "-type", "d", "-name", "nuclei-templates",
-             "-not", "-path", "*/\\.git/*"],
-            capture_output=True, text=True, timeout=20
-        )
-        for line in r.stdout.splitlines():
-            line = line.strip()
-            if line and Path(line).exists():
-                ok(f"Nuclei templates (find): {line}")
-                return line
-    except Exception:
-        pass
-
-    warn("Nuclei template path not found — nuclei will use built-in/default templates")
-    return ""
-
 
 # ── Interactive prompt ─────────────────────────────────────────────────────────
 def ask_yes_no(question, default="y"):
@@ -311,8 +242,7 @@ T = {
     "subfinder": 1800, "assetfinder": 900, "sublist3r": 1200, "findomain": 900,
     "httpx": 1800,
     "gau": 3600, "waybackurls": 3600, "katana": 3600, "hakrawler": 1800,
-    "nuclei": 14400,   # v6.5: 4 saat (daha fazla template)
-    "dalfox": 7200,    # v6.5: 2 saat
+    "naabu": 1800, "searchsploit": 300,
 }
 
 # ── URL Patterns ──────────────────────────────────────────────────────────────
@@ -397,6 +327,113 @@ def _extract_domain_from_any(s: str) -> str:
         pass
     m = re.search(r"([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,63}", s)
     return re.sub(r"^[*]\.", "", m.group(0)) if m else ""
+
+# ── Dry-run (simülasyon) modu ─────────────────────────────────────────────────
+# --dry-run ile açılır: harici araçlar çalıştırılmaz, sadece komutlar gösterilir.
+DRY_RUN = False
+
+# ── Scope enforcement ─────────────────────────────────────────────────────────
+def _as_ip_network(s: str):
+    """Bir string'i IP/CIDR ağı olarak ayrıştırır (maskeyi korur).
+    Ham değeri, sonra host-çıkarılmış hâlini dener. Başarısızsa None."""
+    import ipaddress
+    s = (s or "").strip().strip("[]")
+    for cand in (s, (_extract_domain_from_any(s) or "").strip().strip("[]")):
+        if not cand:
+            continue
+        try:
+            return ipaddress.ip_network(cand, strict=False)
+        except ValueError:
+            continue
+    return None
+
+def _ip_in_scope_exclusions(target: str, exclude_list) -> bool:
+    """Hedef IP/CIDR, out_of_scope_ips listesindeki bir IP/CIDR ile kesişiyor mu?
+    Kapsam dışı bir aralığa TAMAMEN giren ya da onu kapsayan hedefleri yakalar."""
+    import ipaddress
+    if not exclude_list:
+        return False
+    tnet = _as_ip_network(target)
+    if tnet is None:
+        return False
+    for ex in exclude_list:
+        ex = str(ex).strip()
+        if not ex:
+            continue
+        try:
+            enet = ipaddress.ip_network(ex, strict=False)
+        except ValueError:
+            continue
+        if tnet.version != enet.version:
+            continue
+        # kesişim varsa kapsam dışı say
+        if tnet.subnet_of(enet) or enet.subnet_of(tnet) or tnet.overlaps(enet):
+            return True
+    return False
+
+def _expand_cidr_live_hosts(targets: list, cfg: dict, log=None) -> list:
+    """CIDR hedeflerini nmap -sn (ping sweep) ile canlı IP'lere genişletir.
+    Tek IP/domain hedefleri olduğu gibi bırakılır. Dış ağ pentest'te ölü
+    IP'leri taramamak için host discovery adımıdır."""
+    max_hosts = int(_cfg_get(cfg, "settings", "max_live_hosts", default=256))
+    out = []
+    for t in targets:
+        net = _as_ip_network(t)
+        is_cidr = bool(net is not None and net.num_addresses > 1)
+        host = str(net) if is_cidr else t
+        if not is_cidr:
+            out.append(t)
+            continue
+
+        if DRY_RUN:
+            print(f"  {C.YELLOW}[DRY-RUN]{C.RESET} {C.DIM}host-discovery:{C.RESET} "
+                  f"nmap -sn -n {host} -oG - (CIDR olduğu gibi bırakılır)")
+            out.append(t)
+            continue
+
+        if not tool_exists("nmap"):
+            warn(f"nmap yok — {host} CIDR'i host discovery olmadan olduğu gibi taranacak")
+            out.append(t)
+            continue
+
+        info(f"Host discovery (nmap -sn) → {host}")
+        tmp = BASE_DIR / "output" / f"_hostdisc_{re.sub(r'[^0-9A-Za-z]', '_', host)}.gnmap"
+        tmp.parent.mkdir(parents=True, exist_ok=True)
+        run_cmd(f"nmap -sn -n -T4 {host} -oG {tmp}",
+                timeout=T.get("nmap", 1800), log=log, label="host-discovery", retries=1)
+        live = []
+        if tmp.exists():
+            for ln in tmp.read_text(errors="replace").splitlines():
+                m = re.search(r'Host:\s+(\S+).*Status:\s+Up', ln)
+                if m:
+                    live.append(m.group(1))
+            try: tmp.unlink()
+            except: pass
+        live = list(dict.fromkeys(live))
+        if not live:
+            warn(f"{host}: canlı host bulunamadı — CIDR olduğu gibi taranacak")
+            out.append(t)
+            continue
+        if len(live) > max_hosts:
+            warn(f"{host}: {len(live)} canlı host bulundu, ilk {max_hosts} taranacak (settings.max_live_hosts)")
+            live = live[:max_hosts]
+        ok(f"{host}: {len(live)} canlı host → ayrı ayrı taranacak")
+        out.extend(live)
+    # tekilleştir, sıra koru
+    return list(dict.fromkeys(out))
+
+def _exclude_ports_arg(cfg: dict, tool: str) -> str:
+    """config scope.exclude_ports → ilgili aracın hariç-tutma bayrağı."""
+    ports = _cfg_get(cfg, "scope", "exclude_ports", default=[]) or []
+    ports = [str(p).strip() for p in ports if str(p).strip()]
+    if not ports:
+        return ""
+    csv = ",".join(ports)
+    if tool == "nmap":
+        return f" --exclude-ports {csv}"
+    if tool == "naabu":
+        return f" -exclude-ports {csv}"
+    return ""
 
 def _is_ip_target(s: str) -> bool:
     """IPv4, IPv6 veya CIDR bloğu mu? (host adı bir URL içinden gelebilir)"""
@@ -527,18 +564,6 @@ def pick_header_strategy(host: str, cfg: dict) -> dict:
 
 def _hdr_args_httpx(headers: dict) -> str:
     return "".join([f' -H "{k}: {v}"' for k, v in headers.items()])
-
-def _hdr_args_nuclei(headers: dict) -> list:
-    out = []
-    for k, v in headers.items():
-        out += ["-H", f"{k}: {v}"]
-    return out
-
-def _hdr_args_dalfox(headers: dict) -> list:
-    out = []
-    for k, v in headers.items():
-        out += ["--header", f"{k}: {v}"]
-    return out
 
 # ── WAF fingerprinting ────────────────────────────────────────────────────────
 def fingerprint_waf(headers: dict, status: int = 0, body_snip: str = "") -> list:
@@ -705,7 +730,7 @@ def merge_unique_lines(dest: Path, sources: list):
 def categorise_streaming(url_file, out_dir):
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    cats = ["params", "reflection", "forms", "admin", "login", "api", "sensitive", "other", "xss_targets"]
+    cats = ["params", "reflection", "forms", "admin", "login", "api", "sensitive", "other"]
     db_path = out_dir / ".categorise_dedup.sqlite"
     if db_path.exists():
         try: db_path.unlink()
@@ -749,7 +774,6 @@ def categorise_streaming(url_file, out_dir):
                 if _PAT_API.search(path):       _w("api", url)
                 if qs:
                     _w("params", url)
-                    _w("xss_targets", url)
                     if _PAT_PARAM.search("?" + qs):
                         _w("reflection", url)
                 elif _PAT_FORM.search(path):
@@ -780,6 +804,13 @@ def run_cmd(cmd, out_file=None, timeout=120, log=None, label="",
             silent=False, stream=False, retries=2, retry_delay=5):
     if _INT.hard():
         return False, ""
+    if DRY_RUN:
+        lbl = label or (cmd[0] if isinstance(cmd, list) else str(cmd).split()[0])
+        shown = cmd if isinstance(cmd, str) else " ".join(cmd)
+        print(f"  {C.YELLOW}[DRY-RUN]{C.RESET} {C.DIM}{lbl}:{C.RESET} {shown}")
+        if log:
+            log.info(f"[DRY-RUN] {shown}")
+        return True, ""
     _attempt = 0
     while True:
         _ok, _txt = _run_once(cmd, out_file=out_file, timeout=timeout,
@@ -997,8 +1028,7 @@ def _stream_tool(cmd, timeout: int, log=None, label: str = "",
 
 # ══════════════════════════════════════════════════════════════════════════════
 class OneAttackPipeline:
-    def __init__(self, target, cfg, resume=False, auto_nuclei=False, auto_xss=False,
-                 url_targets=None):
+    def __init__(self, target, cfg, resume=False, url_targets=None):
         self.target      = target.strip()
         self.is_ip       = _is_ip_target(self.target)
         self.cfg         = cfg
@@ -1016,8 +1046,6 @@ class OneAttackPipeline:
             if resume:
                 warn(f"Resume istendi ama '{self.target}' için önceki çalışma bulunamadı — yeni klasör oluşturuluyor")
             self.out = BASE_DIR / "output" / f"{_safe_name}_{self.ts}"
-        self.auto_nuclei = auto_nuclei
-        self.auto_xss    = auto_xss
         self.url_targets = url_targets or []
         self.summary     = {}
         self.log         = None
@@ -1029,13 +1057,10 @@ class OneAttackPipeline:
         self.waf_fingerprint = []
         self.block_ratio     = 0.0
         self.adaptive_events = []
-        self.reruns          = {"nuclei": 0, "dalfox": 0}
-
-        # v6.5: nuclei template path (lazy-discovered in stage7)
-        self._nuclei_tpl_path = None
+        self.reruns          = {}
 
         for d in ["01_oneattack", "02_subdomains", "03_alive", "04_urls",
-                  "05_categorized", "06_xss", "07_nuclei", "checkpoints"]:
+                  "05_categorized", "06_services", "checkpoints"]:
             (self.out / d).mkdir(parents=True, exist_ok=True)
 
         self.log = setup_logger(self.out / "pipeline.log")
@@ -1153,6 +1178,70 @@ class OneAttackPipeline:
             sub(f"Cooling down: {sec}s")
             time.sleep(sec)
 
+    # ── KATANA Faz 1 yardımcısı: DNS/e-posta güvenliği + ASN/BGP ───────────────
+    def _recon_dns_email(self, tgt: str, target_ip: str, d: Path):
+        """DNS kayıtları (A/AAAA/NS/MX/SOA/TXT), e-posta güvenliği (SPF/DMARC)
+        ve Team Cymru üzerinden ASN/BGP bilgisini toplar. KATANA Faz 1 (Recon)."""
+        # ASN / BGP — hem IP hem domain için (Team Cymru IP→ASN whois servisi)
+        ip_for_asn = target_ip or ""
+        if not ip_for_asn and not self.is_ip and tool_exists("dig"):
+            _, o = run_cmd(f"dig +short {tgt} A | head -1", timeout=15,
+                           log=self.log, label="dig-a", silent=True, retries=0)
+            ip_for_asn = (o or "").strip().splitlines()[0].strip() if (o or "").strip() else ""
+        if ip_for_asn and tool_exists("whois"):
+            info(f"ASN/BGP lookup (Team Cymru) → {ip_for_asn}")
+            run_cmd(
+                f'whois -h whois.cymru.com " -v {ip_for_asn}"',
+                out_file=d / "asn.txt", timeout=30, log=self.log, label="asn", retries=1
+            )
+
+        # DNS + e-posta güvenliği yalnızca domain hedeflerinde anlamlı
+        if self.is_ip:
+            return
+        if not tool_exists("dig"):
+            sub("dig (dnsutils) yok — DNS/e-posta recon atlandı")
+            return
+
+        info("DNS & e-posta güvenliği recon (A/NS/MX/SOA/SPF/DMARC)")
+        lines = []
+        queries = [
+            ("A",     f"dig +short {tgt} A"),
+            ("AAAA",  f"dig +short {tgt} AAAA"),
+            ("NS",    f"dig +short {tgt} NS"),
+            ("MX",    f"dig +short {tgt} MX"),
+            ("SOA",   f"dig +short {tgt} SOA"),
+            ("TXT",   f"dig +short {tgt} TXT"),
+            ("DMARC", f"dig +short _dmarc.{tgt} TXT"),
+        ]
+        results = {}
+        for label, cmd in queries:
+            _, o = run_cmd(cmd, timeout=20, log=self.log, label=f"dig-{label.lower()}",
+                           silent=True, retries=0)
+            o = (o or "").strip()
+            results[label] = o
+            lines.append(f"=== {label} ===\n{o or '(kayıt yok)'}\n")
+
+        # E-posta güvenliği değerlendirmesi (SPF / DMARC / MX)
+        txt = results.get("TXT", "")
+        spf   = "yes" if re.search(r'v=spf1', txt, re.I) else "no"
+        dmarc = "yes" if re.search(r'v=DMARC1', results.get("DMARC", ""), re.I) else "no"
+        has_mx = "yes" if results.get("MX", "").strip() else "no"
+        lines.append(f"=== EMAIL SECURITY ===\nSPF: {spf}\nDMARC: {dmarc}\nMX: {has_mx}\n")
+
+        if not DRY_RUN:
+            (d / "dns_email.txt").write_text("\n".join(lines), encoding="utf-8", errors="replace")
+        # bulgu: SPF/DMARC eksikliği (dış ağ e-posta spoofing riski)
+        findings = []
+        if spf == "no":   findings.append("SPF kaydı YOK (e-posta spoofing riski)")
+        if dmarc == "no": findings.append("DMARC kaydı YOK (e-posta spoofing riski)")
+        if findings:
+            for f in findings:
+                warn(f"E-posta güvenliği: {f}")
+        else:
+            ok("E-posta güvenliği: SPF + DMARC mevcut")
+        self.summary.setdefault("stage1_recon", {})["email_security"] = {
+            "spf": spf, "dmarc": dmarc, "mx": has_mx, "findings": findings}
+
     # ── Stage 1 ───────────────────────────────────────────────────────────────
     def stage1_oneattack(self):
         stage(1, "Initial Attack")
@@ -1163,9 +1252,12 @@ class OneAttackPipeline:
             ok(f"IP resolved: {tgt} → {target_ip}")
         else:
             warn("IP resolution failed — continuing with domain")
+        if DRY_RUN:
+            print(f"  {C.YELLOW}[DRY-RUN]{C.RESET} {C.DIM}http_probe:{C.RESET} GET https://{tgt}")
         try:
-            probe = http_probe(f"https://{tgt}", self.cfg, timeout=12)
-            (d / "http_probe.json").write_text(json.dumps(probe, ensure_ascii=False, indent=2), encoding="utf-8")
+            probe = {} if DRY_RUN else http_probe(f"https://{tgt}", self.cfg, timeout=12)
+            if not DRY_RUN:
+                (d / "http_probe.json").write_text(json.dumps(probe, ensure_ascii=False, indent=2), encoding="utf-8")
             if probe.get("ok"):
                 ok(f"HTTP probe: {probe.get('status')} ({probe.get('client')}) "
                    f"server={probe.get('server','?')} len={probe.get('len','?')}")
@@ -1184,6 +1276,8 @@ class OneAttackPipeline:
             out_file=d / "whois.txt", timeout=T["whois"],
             log=self.log, label="whois", retries=2, retry_delay=5
         )
+        # ── KATANA Faz 1: DNS / e-posta güvenliği + ASN/BGP recon ──────────────
+        self._recon_dns_email(tgt, target_ip, d)
         if tool_exists("whatweb"):
             run_cmd(
                 f"whatweb {tgt} -a 3 --open-timeout=10 --read-timeout=30 --log-verbose={d}/whatweb.txt",
@@ -1203,10 +1297,11 @@ class OneAttackPipeline:
             sub("wafw00f not found")
         if tool_exists("nmap"):
             nmap_target = target_ip if target_ip else tgt
-            # IP/CIDR hedeflerinde daha kapsamlı port taraması yapılır.
-            nmap_ports = "-p-" if self.is_ip else "--top-ports 1000"
+            excl = _exclude_ports_arg(self.cfg, "nmap")
+            # Hızlı ön tarama (top 1000). IP hedeflerinde tam 65535 port taraması
+            # + servise özel enumeration ayrı bir aşamada (stage6) naabu ile yapılır.
             run_cmd(
-                f"nmap -sV -sC --open -T4 {nmap_ports} {nmap_target} -oN {d}/nmap.txt",
+                f"nmap -sV -sC --open -T4 --top-ports 1000{excl} {nmap_target} -oN {d}/nmap.txt",
                 timeout=T["nmap"], log=self.log, label="nmap", retries=1, retry_delay=5
             )
         else:
@@ -1525,655 +1620,408 @@ class OneAttackPipeline:
         counts = categorise_streaming(url_file, d)
 
         # Checkpoint her kategoriyi ayrı kaydet
-        for name in ["reflection", "xss_targets", "params", "forms"]:
+        for name in ["reflection", "params", "forms"]:
             p = d / f"{name}.txt"
             if p.exists() and p.stat().st_size > 0:
                 shutil.copy2(p, self._cp(f"stage5_{name}"))
 
-        normalize = canonicalize_url if bool(_cfg_get(self.cfg, "settings", "canonicalize_urls", default=True)) else None
-
-        def _xss_ok(u: str) -> bool:
-            if not u.startswith("http"): return False
-            if len(u) > 3000: return False
-            # Parametre olmayan URL'leri XSS listesine alma
-            try:
-                parsed = urlparse(u)
-                if not parsed.query:
-                    # Form endpoint'leri (.php, .asp vb.) yine de kabul et
-                    if not _PAT_FORM.search(parsed.path):
-                        return False
-                if _PAT_SKIP.search(parsed.path):
-                    return False
-            except:
-                pass
-            return True
-
-        # ── v6.6: 3 ayrı öncelikli XSS dosyası oluştur ─────────────────────
-        #  Tier-1: reflection.txt  → sunucuya yansıyan parametreler (en değerli)
-        #  Tier-2: params.txt      → herhangi bir query parametresi olan URL'ler
-        #  Tier-3: forms.txt       → .php/.asp gibi form endpoint'leri (parametresiz)
-
-        tier1_src = d / "reflection.txt"
-        tier2_src = d / "params.txt"
-        tier3_src = d / "forms.txt"
-
-        tier1_out = d / "xss_tier1_reflected.txt"
-        tier2_out = d / "xss_tier2_params.txt"
-        tier3_out = d / "xss_tier3_forms.txt"
-        xss_all   = d / "xss-targets-all.txt"
-
-        # Tier-1: reflected (parametre değeri response'a yansıyanlar)
-        n1 = 0
-        if tier1_src.exists() and tier1_src.stat().st_size > 0:
-            n1 = dedup_files_normalized([tier1_src], tier1_out,
-                                        filter_fn=_xss_ok, normalize_fn=normalize)
-        ok(f"XSS Tier-1 (reflected):  {n1:,} URLs → {tier1_out.name}")
-
-        # Tier-2: params (query string var ama reflection teyidi yok)
-        #   reflection ile overlap'i çıkar
-        tier1_seen = set()
-        if tier1_out.exists():
-            for ln in tier1_out.read_text(errors="replace").splitlines():
-                ln = ln.strip()
-                if ln: tier1_seen.add(ln)
-
-        n2 = 0
-        if tier2_src.exists() and tier2_src.stat().st_size > 0:
-            tmp2 = d / "_tmp_params_raw.txt"
-            dedup_files_normalized([tier2_src], tmp2, filter_fn=_xss_ok, normalize_fn=normalize)
-            # tier1'de olanları çıkar
-            with tmp2.open(errors="replace") as fi, tier2_out.open("w") as fo:
-                for ln in fi:
-                    ln = ln.strip()
-                    if ln and ln not in tier1_seen:
-                        fo.write(ln + "\n")
-                        n2 += 1
-            try: tmp2.unlink()
-            except: pass
-        ok(f"XSS Tier-2 (params):     {n2:,} URLs → {tier2_out.name}")
-
-        # Tier-3: form endpoints (parametresiz ama XSS'e açık olabilir)
-        tier12_seen = tier1_seen.copy()
-        if tier2_out.exists():
-            for ln in tier2_out.read_text(errors="replace").splitlines():
-                ln = ln.strip()
-                if ln: tier12_seen.add(ln)
-
-        n3 = 0
-        if tier3_src.exists() and tier3_src.stat().st_size > 0:
-            tmp3 = d / "_tmp_forms_raw.txt"
-            # forms için _xss_ok'u biraz gevşet (parametresiz olabilir)
-            def _form_ok(u):
-                if not u.startswith("http"): return False
-                if len(u) > 3000: return False
-                try:
-                    if _PAT_SKIP.search(urlparse(u).path): return False
-                except: pass
-                return True
-            dedup_files_normalized([tier3_src], tmp3, filter_fn=_form_ok, normalize_fn=normalize)
-            with tmp3.open(errors="replace") as fi, tier3_out.open("w") as fo:
-                for ln in fi:
-                    ln = ln.strip()
-                    if ln and ln not in tier12_seen:
-                        fo.write(ln + "\n")
-                        n3 += 1
-            try: tmp3.unlink()
-            except: pass
-        ok(f"XSS Tier-3 (forms):      {n3:,} URLs → {tier3_out.name}")
-
-        # Hepsinin birleşimi (öncelik sırasıyla: tier1 → tier2 → tier3)
-        all_sources = [f for f in [tier1_out, tier2_out, tier3_out]
-                       if f.exists() and f.stat().st_size > 0]
-        if not all_sources:
-            # Son çare: tüm URL'leri dene
-            warn("No categorised XSS targets — falling back to all URLs with params")
-            all_sources = [url_file]
-
-        n_all = dedup_files_normalized(all_sources, xss_all,
-                                       filter_fn=_xss_ok if all_sources != [url_file] else None,
-                                       normalize_fn=normalize)
-
-        # Checkpoint'lere yaz (stage6 bunları okuyacak)
-        shutil.copy2(tier1_out if tier1_out.exists() and n1 > 0 else
-                     (tier2_out if tier2_out.exists() and n2 > 0 else xss_all),
-                     self._cp("stage5_xss_tier1"))
-        if tier2_out.exists() and n2 > 0:
-            shutil.copy2(tier2_out, self._cp("stage5_xss_tier2"))
-        if tier3_out.exists() and n3 > 0:
-            shutil.copy2(tier3_out, self._cp("stage5_xss_tier3"))
-        shutil.copy2(xss_all, self._cp("stage5_xss_targets_all"))
-
         ok(f"Categorisation complete — {sum(counts.values()):,} URLs processed")
-        info(f"XSS tiers: T1(reflected)={n1:,}  T2(params)={n2:,}  T3(forms)={n3:,}  total={n_all:,}")
         self.summary["stage5"] = {
             "status": "done",
-            "xss_tier1_reflected": {"count": n1, "file": str(tier1_out)},
-            "xss_tier2_params":    {"count": n2, "file": str(tier2_out)},
-            "xss_tier3_forms":     {"count": n3, "file": str(tier3_out)},
-            "xss_targets_all":     {"count": n_all, "file": str(xss_all)},
-            "categories":          {cat: {"count": cnt, "file": str(d / f"{cat}.txt")}
-                                    for cat, cnt in counts.items()},
+            "categories": {cat: {"count": cnt, "file": str(d / f"{cat}.txt")}
+                           for cat, cnt in counts.items()},
         }
 
     # ══════════════════════════════════════════════════════════════════════════
-    # Stage 6 — Dalfox XSS  (v6.5: agresif mod + BXSS)
+    # Stage 6 — Port & Service Enum  (IP hedefleri için: naabu → nmap → searchsploit)
     # ══════════════════════════════════════════════════════════════════════════
-    def _run_dalfox_once(self, xss_file: Path, d: Path, run_tag: str) -> dict:
-        base_rate    = int(_cfg_get(self.cfg, "settings", "rate_limit", default=8))
-        base_workers = int(_cfg_get(self.cfg, "settings", "threads", default=15))
-        timeout_req  = int(_cfg_get(self.cfg, "settings", "timeout", default=20))
-        workers  = self._tuned_threads(min(base_workers, 20), 20)  # v6.5: 15→20
-        delay_ms = self._tuned_delay_ms(base_rate)
-        delay_ms = max(200, delay_ms)  # min 200ms
-        ua    = _pick_ua()
-        proxy = (_cfg_get(self.cfg, "settings", "proxy", default="") or "").strip()
+    def _naabu_open_ports(self, ip: str, d: Path) -> list:
+        """naabu ile tüm portları hızlıca tara, açık port numaralarını döndür.
+        naabu yoksa/başarısızsa nmap hızlı SYN taramasına düşer."""
+        ports_file = d / "naabu_ports.txt"
+        rate = int(_cfg_get(self.cfg, "settings", "rate_limit", default=100)) * 10
+        rate = min(max(rate, 1000), 10000)
 
-        blind_cb     = (_cfg_get(self.cfg, "tools", "blind_xss_callback", default="") or "").strip()
-        custom_pl    = (_cfg_get(self.cfg, "tools", "dalfox_custom_payload", default="") or "").strip()
-
-        out_all = d / f"dalfox_findings{run_tag}.txt"
-
-        dalfox_args = [
-            "dalfox", "file", str(xss_file),
-            "--no-color",
-            "--follow-redirects",
-            "--deep-domxss",           # v6.5: kept
-            "--mining-dom",            # v6.5: DOM parametre madenciliği
-            "--mining-dict",           # v6.5: dict ile parametre keşfi
-            "--delay",   str(delay_ms),
-            "--worker",  str(workers),
-            "--timeout", str(timeout_req),
-            "--user-agent", ua,
-            "--format", "plain",
-            "--output", str(out_all),
-        ]
-
-        # v6.5: BXSS (blind XSS) callback
-        if blind_cb:
-            dalfox_args += ["--blind", blind_cb]
-            info(f"  BXSS callback: {blind_cb}")
-
-        # v6.5: custom payload dosyası
-        if custom_pl and Path(custom_pl).exists():
-            dalfox_args += ["--custom-payload", custom_pl]
-            info(f"  Custom payloads: {custom_pl}")
-
-        # v6.5: WAF bypass headerlar
-        headers = pick_header_strategy(self.target, self.cfg)
-        dalfox_args += _hdr_args_dalfox(headers)
-
-        if proxy:
-            dalfox_args += ["--proxy", proxy]
-
-        info(f"Dalfox XSS{run_tag or ''} [workers={workers} delay={delay_ms}ms timeout={timeout_req}s | "
-             f"targets={_count_lines(xss_file):,}]")
-        print(f"  {C.DIM}{'─'*58}{C.RESET}", flush=True)
-
-        if self.log:
-            self.log.info(f"[DALFOX CMD] {dalfox_args}")
-
-        block_hits  = [0]
-        http_reqs   = [0]
-        poc_found   = [0]
-
-        def _on_line(line: str):
-            lo = line.lower()
-            if re.search(r'https?://', lo):
-                http_reqs[0] += 1
-            if "403" in lo or "429" in lo or "forbidden" in lo or "too many requests" in lo:
-                block_hits[0] += 1
-            if "[poc]" in lo or "[vuln]" in lo or "[G]" in line or "[R]" in line:
-                poc_found[0] += 1
-                if sys.stdout.isatty():
-                    sys.stdout.write(f"\r{' ' * 72}\r")
-                print(f"  {C.RED}{C.BOLD}[XSS FOUND]{C.RESET} {line}", flush=True)
-
-        rc, total_lines, killed = _stream_tool(
-            dalfox_args,
-            timeout=T["dalfox"],
-            log=self.log,
-            label="dalfox",
-            line_cb=_on_line,
-        )
-        print(f"  {C.DIM}{'─'*58}{C.RESET}", flush=True)
-        findings = _count_lines(out_all)
-        ratio    = (block_hits[0] / max(1, http_reqs[0])) if http_reqs[0] > 0 else 0.0
-        info(f"Dalfox{run_tag or ''}: {findings} XSS findings | {total_lines:,} lines | "
-             f"block={block_hits[0]} ({ratio:.1%}) | PoC live={poc_found[0]}")
-        return {
-            "workers":      workers,
-            "delay_ms":     delay_ms,
-            "blocked_hits": block_hits[0],
-            "total_lines":  total_lines,
-            "block_ratio":  round(ratio, 4),
-            "findings":     findings,
-            "poc_live":     poc_found[0],
-            "file_txt":     str(out_all),
-        }
-
-    def stage6_xss(self):
-        if _INT.hard():
-            return
-        stage(6, "XSS Testing — Dalfox (Tiered)")
-
-        if not tool_exists("dalfox"):
-            warn("dalfox not found — skipping XSS")
-            self.summary["stage6"] = {"status": "skipped", "reason": "not_found"}
-            return
-
-        # ── Tier dosyalarını topla ────────────────────────────────────────────
-        tier1 = self._cp("stage5_xss_tier1")   # reflected (öncelik 1)
-        tier2 = self._cp("stage5_xss_tier2")   # params    (öncelik 2)
-        tier3 = self._cp("stage5_xss_tier3")   # forms     (öncelik 3)
-        all_f = self._cp("stage5_xss_targets_all")
-
-        def _tier_count(p):
-            return _count_lines(p) if (p and p.exists() and p.stat().st_size > 0) else 0
-
-        n1 = _tier_count(tier1)
-        n2 = _tier_count(tier2)
-        n3 = _tier_count(tier3)
-        n_all = _tier_count(all_f)
-
-        # Kullanılabilir tier'ları belirle
-        tiers = []
-        if n1 > 0: tiers.append(("Tier-1 reflected", tier1, n1))
-        if n2 > 0: tiers.append(("Tier-2 params",    tier2, n2))
-        if n3 > 0: tiers.append(("Tier-3 forms",     tier3, n3))
-
-        # Hiçbir tier yoksa all_f'e düş
-        if not tiers:
-            if n_all > 0:
-                tiers = [("All URLs (fallback)", all_f, n_all)]
-            else:
-                warn("No XSS target files found — skipping XSS")
-                self.summary["stage6"] = {"status": "skipped", "reason": "no_xss_targets"}
-                return
-
-        # ── Kullanıcıya özet göster ───────────────────────────────────────────
-        print(f"\n  {C.CYAN}XSS Target Breakdown:{C.RESET}")
-        for label, _, cnt in tiers:
-            print(f"    {C.DIM}→{C.RESET} {label}: {C.BOLD}{cnt:,}{C.RESET} URLs")
-        total_xss_targets = sum(cnt for _, _, cnt in tiers)
-        print(f"    {C.DIM}→{C.RESET} Total: {C.BOLD}{total_xss_targets:,}{C.RESET}")
-
-        if not self.auto_xss:
-            if not ask_yes_no(f"Run Dalfox XSS test? ({total_xss_targets:,} targets, {len(tiers)} tiers)"):
-                warn("XSS skipped")
-                self.summary["stage6"] = {"status": "skipped", "reason": "user_choice"}
-                return
-        else:
-            info("Dalfox starting (auto mode)")
-
-        d = self.out / "06_xss"
-        d.mkdir(parents=True, exist_ok=True)
-
-        all_results   = []
-        total_findings = 0
-        last_out_file  = None
-
-        # ── Her tier'ı sırayla tara ───────────────────────────────────────────
-        for tier_label, tier_file, tier_count in tiers:
-            if _INT.hard():
-                warn("Hard interrupt — stopping XSS tiers")
-                break
-
-            info(f"{'─'*50}")
-            info(f"Dalfox → {tier_label} ({tier_count:,} URLs)")
-
-            # tier tag: "tier1", "tier2", "tier3" veya "fallback"
-            run_tag = "_" + tier_label.split()[0].lower().replace("-", "")
-
-            r = self._run_dalfox_once(tier_file, d, run_tag=run_tag)
-            all_results.append({"tier": tier_label, "count": tier_count, **r})
-            total_findings += r["findings"]
-            last_out_file = r["file_txt"]
-
-            # Adaptive: bu tier'da çok bloklandıysak sonraki tier'ı yavaşlat
-            thr = float(_cfg_get(self.cfg, "settings", "adaptive_threshold", default=0.18))
-            if r["total_lines"] > 0 and r["block_ratio"] >= thr:
-                self._apply_adaptive(f"dalfox {tier_label} block {r['block_ratio']:.2%}")
-                if _INT.hard():
-                    break
-                # tier2 ve tier3 varsa devam etmeden önce bekle
-                remaining = [t for t in tiers if t[0] != tier_label]
-                if remaining:
-                    self._pause_before_rerun()
-
-        # ── Tüm tier bulguları birleştir ──────────────────────────────────────
-        merged_out = d / "dalfox_all_findings.txt"
-        tier_files = [Path(r["file_txt"]) for r in all_results if r.get("file_txt")]
-        if tier_files:
-            merge_unique_lines(merged_out, tier_files)
-            total_findings = _count_lines(merged_out)
-            shutil.copy2(merged_out, self._cp("stage6_xss"))
-            last_out_file = str(merged_out)
-
-        print(f"\n  {C.DIM}{'─'*58}{C.RESET}")
-        if total_findings:
-            ok(f"XSS findings total: {total_findings} → {merged_out.name}")
-        else:
-            ok("No XSS findings across all tiers")
-
-        # ── Tier bazlı özet ───────────────────────────────────────────────────
-        print(f"\n  {C.CYAN}XSS Results by Tier:{C.RESET}")
-        for r in all_results:
-            cnt = r.get("findings", 0)
-            col = C.RED + C.BOLD if cnt > 0 else C.DIM
-            print(f"    {col}→ {r['tier']}: {cnt} findings "
-                  f"(block={r.get('block_ratio',0):.1%}){C.RESET}")
-
-        self.summary["stage6"] = {
-            "status":          "done",
-            "tiers_run":       len(all_results),
-            "total_targets":   total_xss_targets,
-            "total_findings":  total_findings,
-            "file":            last_out_file or "",
-            "tier_results":    all_results,
-        }
-
-    # ══════════════════════════════════════════════════════════════════════════
-    # Stage 7 — Nuclei  (v6.5: template discovery + severity + exclude tags)
-    # ══════════════════════════════════════════════════════════════════════════
-    def _get_nuclei_template_path(self) -> str:
-        """Lazy-init nuclei template path."""
-        if self._nuclei_tpl_path is None:
-            cfg_tpl = (_cfg_get(self.cfg, "tools", "nuclei_templates", default="") or "").strip()
-            self._nuclei_tpl_path = discover_nuclei_templates(cfg_override=cfg_tpl)
-        return self._nuclei_tpl_path
-
-    def _run_nuclei_once(self, targets: Path, d: Path, run_tag: str) -> dict:
-        threads     = self._tuned_threads(min(int(_cfg_get(self.cfg,"settings","threads",default=15)), 25), 25)
-        rate        = self._tuned_rate(min(int(_cfg_get(self.cfg,"settings","rate_limit",default=8)), 20), 20)
-        timeout_req = min(int(_cfg_get(self.cfg,"settings","timeout",default=20)), 30)
-        proxy       = (_cfg_get(self.cfg,"settings","proxy",default="") or "").strip()
-        ua          = _pick_ua()
-
-        # v6.5: severity + template path + exclude tags
-        severity    = (_cfg_get(self.cfg,"tools","nuclei_severity",default="critical,high,medium") or "").strip()
-        excl_tags   = (_cfg_get(self.cfg,"tools","nuclei_excluded_tags",default="intrusive,dos") or "").strip()
-        tpl_path    = self._get_nuclei_template_path()
-
-        nout  = d / f"nuclei_results{run_tag}.txt"
-        njson = d / f"nuclei_results{run_tag}.json"
-        target_count = _count_lines(targets)
-
-        nuc_args = ["nuclei"]
-        if target_count == 1:
-            single = targets.read_text(errors="replace").strip().splitlines()[0].strip()
-            nuc_args += ["-u", single]
-        else:
-            nuc_args += ["-l", str(targets)]
-
-        # v6.5: template path
-        if tpl_path:
-            nuc_args += ["-t", tpl_path]
-            sub(f"Nuclei templates: {tpl_path}")
-        else:
-            sub("Nuclei: using built-in/default templates")
-
-        # v6.5: auto-scan mode (technology-based template selection)
-        nuc_args += ["-as"]
-
-        nuc_help = ""
-        try:
-            r = subprocess.run(["nuclei", "-h"], capture_output=True, timeout=5)
-            nuc_help = (r.stdout + r.stderr).decode("utf-8", errors="replace")
-        except Exception:
-            pass
-
-        _nl = "\n"
-        flag_c  = "-c"  if ("-c "  in nuc_help or ("-c" + _nl)  in nuc_help) else "-concurrency"
-        flag_rl = "-rl" if ("-rl " in nuc_help or ("-rl" + _nl) in nuc_help) else "-rate-limit"
-
-        nuc_args += [
-            flag_c,  str(threads),
-            flag_rl, str(rate),
-            "-timeout",  str(timeout_req),
-            "-retries",  "2",
-            "-follow-redirects",
-            "-no-color",
-            "-H", f"User-Agent: {ua}",
-        ]
-
-        # v6.5: bypass headers
-        bypass_hdrs = _bypass_headers_extra()
-        for k, v in list(bypass_hdrs.items())[:3]:  # sadece IP spoof headers
-            nuc_args += ["-H", f"{k}: {v}"]
-
-        # v6.5: severity filter
-        if severity:
-            nuc_args += ["-severity", severity]
-            sub(f"Nuclei severity filter: {severity}")
-        else:
-            sub("Nuclei: no severity filter (all severities)")
-
-        # v6.5: exclude noisy/dangerous tags
-        if excl_tags:
-            nuc_args += ["-etags", excl_tags]
-            sub(f"Nuclei excluded tags: {excl_tags}")
-
-        nuc_args += ["-o", str(nout)]
-
-        # v6.5: JSON export
-        if "-je " in nuc_help or ("-je" + _nl) in nuc_help:
-            nuc_args += ["-je", str(njson)]
-        elif "-json-export" in nuc_help:
-            nuc_args += ["-json-export", str(njson)]
-
-        if proxy:
-            nuc_args += ["-proxy", proxy]
-
-        info(f"Nuclei{run_tag or ''} [c={threads} rl={rate} sev={severity or 'all'} | {target_count:,} targets]")
-        print(f"  {C.DIM}{'─'*58}{C.RESET}", flush=True)
-        if self.log:
-            self.log.info(f"[NUCLEI CMD] {nuc_args}")
-
-        findings_live = [0]
-        sev_counts    = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
-        stop_spin     = threading.Event()
-        start_t       = time.time()
-        frames        = ["⠋","⠙","⠹","⠸","⠼","⠴","⠦","⠧","⠇","⠏"]
-
-        def _spin():
-            if not sys.stdout.isatty():
-                return
-            i = 0
-            while not stop_spin.is_set():
-                elapsed = int(time.time() - start_t)
-                crit = sev_counts["critical"]
-                high = sev_counts["high"]
-                sys.stdout.write(
-                    f"\r  {C.CYAN}{frames[i%10]}{C.RESET} "
-                    f"{C.DIM}nuclei{C.RESET} "
-                    f"{C.RED if crit else C.DIM}{findings_live[0]} findings"
-                    f"{'  CRIT:'+str(crit) if crit else ''}"
-                    f"{'  HIGH:'+str(high) if high else ''}{C.RESET} "
-                    f"{C.DIM}{elapsed}s{C.RESET}   "
-                )
-                sys.stdout.flush()
-                i += 1
-                time.sleep(0.12)
-            sys.stdout.write(f"\r{chr(32)*80}\r")
-            sys.stdout.flush()
-
-        spin_t = threading.Thread(target=_spin, daemon=True)
-        spin_t.start()
-
-        blocked_hits   = 0
-        http_responses = 0
-        total_lines    = 0
-        proc           = None
-
-        try:
-            proc = subprocess.Popen(
-                nuc_args,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                env={**os.environ},
+        if tool_exists("naabu"):
+            info(f"naabu — full port scan (65535 ports, rate={rate})")
+            excl = _exclude_ports_arg(self.cfg, "naabu")
+            run_cmd(
+                f"naabu -host {ip} -p - -rate {rate} -silent{excl} -o {ports_file}",
+                timeout=T["naabu"], log=self.log, label="naabu", retries=1, retry_delay=5
             )
-            for raw in proc.stderr:
-                line = strip_ansi(raw.decode("utf-8", errors="replace").rstrip())
-                if not line:
-                    continue
-                total_lines += 1
-                if _INT.hard() or _INT.interrupted():
-                    proc.kill(); proc.wait(3); break
-                lo = line.lower()
-                if re.search(r'https?://', line):
-                    http_responses += 1
-                if "[403]" in lo or "[429]" in lo or "forbidden" in lo:
-                    blocked_hits += 1
-
-                # v6.5: daha iyi severity parsing
-                msev = re.search(r'\[(critical|high|medium|low|info)\]', line, re.I)
-                if msev:
-                    s = msev.group(1).lower()
-                    sev_counts[s] = sev_counts.get(s, 0) + 1
-                    findings_live[0] += 1
-                    col = {
-                        "critical": C.RED + C.BOLD,
-                        "high":     C.RED,
-                        "medium":   C.YELLOW,
-                        "low":      C.BLUE,
-                        "info":     C.DIM,
-                    }.get(s, C.DIM)
-                    if sys.stdout.isatty():
-                        sys.stdout.write(f"\r{chr(32)*80}\r")
-                    print(f"  {col}[{s.upper()}]{C.RESET} {line}", flush=True)
-                    if self.log:
-                        self.log.info(f"[FINDING] [{s}] {line}")
-                elif "[ERR]" in line or "error" in lo:
-                    if sys.stdout.isatty():
-                        sys.stdout.write(f"\r{chr(32)*80}\r")
-                    warn(f"nuclei: {line}")
-                    if self.log:
-                        self.log.warning(f"[NUCLEI-ERR] {line}")
-                elif self.log and ("[INF]" in line or "[WRN]" in line):
-                    self.log.debug(f"[NUCLEI] {line}")
-            proc.wait()
-        except Exception as ex:
-            warn(f"Nuclei error: {ex}")
-            if self.log:
-                self.log.exception("nuclei exception")
-        finally:
-            stop_spin.set()
-            spin_t.join(1)
-            if proc and proc.poll() is None:
-                try: proc.kill(); proc.wait(2)
+            # Dry-run: naabu çıktı üretmez → downstream komutları göstermek için
+            # temsili açık port kümesi döndür.
+            if DRY_RUN:
+                sub("[DRY-RUN] örnek açık portlar varsayılıyor: 21,22,80,443,445,161")
+                return ["21", "22", "80", "443", "445", "161"]
+        else:
+            sub("naabu not found — falling back to nmap fast scan")
+            tmp = d / "_nmap_fast.txt"
+            excl = _exclude_ports_arg(self.cfg, "nmap")
+            run_cmd(
+                f"nmap -p- --min-rate 1500 -T4 -Pn --open{excl} {ip} -oG {tmp}",
+                timeout=T["nmap"], log=self.log, label="nmap-fast", retries=1, retry_delay=5
+            )
+            # grep'able çıktıdan portları çıkar → naabu formatına normalize et
+            found = set()
+            if tmp.exists():
+                for ln in tmp.read_text(errors="replace").splitlines():
+                    for m in re.finditer(r'(\d{1,5})/open/', ln):
+                        found.add(m.group(1))
+                try: tmp.unlink()
                 except: pass
+            if found:
+                ports_file.write_text("\n".join(f"{ip}:{p}" for p in sorted(found, key=int)),
+                                      encoding="utf-8")
 
-        print(f"  {C.DIM}{'─'*58}{C.RESET}", flush=True)
-        findings = _count_lines(nout)
-        ratio    = (blocked_hits / max(1, http_responses)) if http_responses > 0 else 0.0
+        ports = []
+        if ports_file.exists():
+            for ln in ports_file.read_text(errors="replace").splitlines():
+                ln = ln.strip()
+                m = re.search(r':(\d{1,5})\s*$', ln)
+                if m:
+                    ports.append(m.group(1))
+        # tekilleştir + sırala
+        ports = sorted(set(ports), key=lambda x: int(x))
+        return ports
 
-        # v6.5: severity summary
-        sev_str = " | ".join([f"{k}={v}" for k, v in sev_counts.items() if v > 0])
-        info(f"Nuclei{run_tag or ''}: {findings} findings | {total_lines:,} lines | "
-             f"block={blocked_hits} ({ratio:.1%})")
-        if sev_str:
-            sub(f"Severity breakdown: {sev_str}")
-
-        return {
-            "threads": threads, "rate": rate,
-            "blocked_hits": blocked_hits, "total_lines": total_lines,
-            "http_responses": http_responses, "block_ratio": round(ratio, 4),
-            "findings": findings, "file_txt": str(nout), "file_json": str(njson),
-            "severity_counts": sev_counts,
-            "template_path": tpl_path or "built-in",
-        }
-
-    def stage7_nuclei(self):
+    def stage6_service_enum(self):
         if _INT.hard():
             return
-        if not self.auto_nuclei:
-            if not ask_yes_no("Run Nuclei vulnerability scan?"):
-                warn("Nuclei skipped")
-                self.summary["stage7"] = {"status": "skipped", "reason": "user_choice"}
-                return
+        # Yalnızca IP/CIDR hedeflerinde çalışır — domain hedeflerinde atlanır.
+        if not self.is_ip:
+            sub("Domain target — service enumeration skipped (IP hedefleri içindir)")
+            self.summary["stage6"] = {"status": "skipped", "reason": "not_ip_target"}
+            return
+
+        stage(6, "Port & Service Enumeration")
+        d  = self.out / "06_services"
+        d.mkdir(parents=True, exist_ok=True)
+        # CIDR ise maskeyi koru (naabu/nmap CIDR'i doğrudan kabul eder),
+        # aksi halde tekil IP'ye çöz.
+        _net = _as_ip_network(self.target)
+        if _net is not None and _net.num_addresses > 1:
+            ip = str(_net)
         else:
-            info("Nuclei starting (auto mode)")
-        if not tool_exists("nuclei"):
-            warn("nuclei not found")
-            self.summary["stage7"] = {"status": "skipped", "reason": "not_found"}
+            ip = self._resolve_ip(self.target) or self.target
+
+        if not tool_exists("nmap"):
+            warn("nmap not found — service enumeration skipped")
+            self.summary["stage6"] = {"status": "skipped", "reason": "nmap_not_found"}
             return
 
-        stage(7, "Nuclei Vulnerability Scanning")
-        d          = self.out / "07_nuclei"
-        alive_file = self._cp("stage3_alive")
-        urls_file  = self._cp("stage4_urls")
-        targets    = d / "nuclei_targets.txt"
+        # ── 1) Hızlı tam port keşfi (naabu) ───────────────────────────────────
+        ports = self._naabu_open_ports(ip, d)
+        if not ports:
+            warn("No open ports discovered — skipping deep scan")
+            self.summary["stage6"] = {"status": "done", "open_ports": 0,
+                                       "note": "no_open_ports"}
+            checkpoint(self._cp("stage6_done"), [f"ports:0"], "service_enum")
+            return
+        ok(f"Open ports: {len(ports)} → {', '.join(ports[:20])}{' …' if len(ports) > 20 else ''}")
 
-        src_files = [p for p in [alive_file, urls_file] if p and Path(p).exists() and p.stat().st_size > 0]
-        for sf in src_files:
-            sub(f"Nuclei source: {sf.name} ({_count_lines(sf):,} lines)")
-
-        merged_count = dedup_files_normalized(
-            src_files, targets,
-            filter_fn=lambda u: u.startswith("http"),
-            normalize_fn=(canonicalize_url if bool(_cfg_get(self.cfg, "settings", "canonicalize_urls", default=True)) else None)
+        # ── 2) Açık portlarda derin nmap (servis/versiyon/OS + NSE) ───────────
+        port_csv = ",".join(ports)
+        nmap_txt = d / "nmap_services.txt"
+        nmap_xml = d / "nmap_services.xml"
+        # KATANA Faz 2: yetkili vuln taraması ~ nmap NSE (vulners + vuln kategorisi)
+        # → CVE + CVSS v3.1 skorları. config settings.vuln_scan ile kapatılabilir.
+        vuln = bool(_cfg_get(self.cfg, "settings", "vuln_scan", default=True))
+        script_arg = " --script vulners,vuln" if vuln else " -sC"
+        info(f"nmap deep scan on {len(ports)} open ports (-sV{' +vuln/CVSS' if vuln else ' -sC'} -O)")
+        run_cmd(
+            f"nmap -sV{script_arg} -O -T4 -Pn -p {port_csv} {ip} -oN {nmap_txt} -oX {nmap_xml}",
+            timeout=T["nmap"], log=self.log, label="nmap-deep", retries=1, retry_delay=5
         )
+        # Rapor bu dosyayı 01_oneattack/nmap.txt'ten okuyor → daha zengin sonucu oraya kopyala
+        if nmap_txt.exists() and nmap_txt.stat().st_size > 0:
+            try:
+                shutil.copy2(nmap_txt, self.out / "01_oneattack" / "nmap.txt")
+            except Exception:
+                pass
 
-        if merged_count == 0 and alive_file.exists() and alive_file.stat().st_size > 0:
-            shutil.copy2(alive_file, targets)
-            merged_count = _count_lines(targets)
+        # ── 3) searchsploit ile CVE / exploit eşleme (nmap XML'den) ───────────
+        exploit_count = 0
+        ss_txt = d / "searchsploit.txt"
+        if tool_exists("searchsploit"):
+            if DRY_RUN or (nmap_xml.exists() and nmap_xml.stat().st_size > 0):
+                info("searchsploit — nmap servis versiyonlarını Exploit-DB ile eşliyor")
+                _, out = run_cmd(
+                    f"searchsploit --nmap {nmap_xml} --color=false",
+                    timeout=T["searchsploit"], log=self.log, label="searchsploit", retries=0
+                )
+                if out and out.strip():
+                    ss_txt.write_text(out, encoding="utf-8", errors="replace")
+                    # kaba exploit sayımı: 'Exploit Title' başlığı altındaki '|' ayraçlı satırlar
+                    for ln in out.splitlines():
+                        if re.search(r'\|\s*(exploits|shellcodes)/', ln, re.I):
+                            exploit_count += 1
+                    ok(f"searchsploit: ~{exploit_count} olası exploit eşleşmesi → {ss_txt.name}")
+                else:
+                    sub("searchsploit: eşleşme bulunamadı")
+            else:
+                sub("searchsploit: nmap XML üretilemedi — atlanıyor")
+        else:
+            sub("searchsploit not found (exploitdb paketi) — CVE eşleme atlandı")
 
-        if merged_count == 0:
-            warn("Nuclei target list empty — skipping")
-            self.summary["stage7"] = {"status": "skipped", "reason": "empty_targets"}
-            return
+        # ── 4) UDP top-ports taraması (SNMP/DNS/NTP/IKE dış ağda kritik) ──────
+        udp_services = self._udp_scan(ip, d)
 
-        ok(f"Nuclei targets: {targets.name} — {merged_count:,} URLs")
+        # ── 5) Servise özel enumeration (açık porta göre koşullu) ─────────────
+        services = self._parse_open_services(nmap_txt, ports) + udp_services
+        modules_run = self._run_service_modules(ip, d, services)
 
-        # v6.5: template update (optional, silently fail)
-        sub("Updating nuclei templates (optional)...")
-        try:
-            subprocess.run(
-                ["nuclei", "-update-templates", "-silent"],
-                timeout=120, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-            )
-            ok("Templates updated")
-        except Exception:
-            sub("Template update skipped")
-
-        r1 = self._run_nuclei_once(targets, d, run_tag="")
-        thr = float(_cfg_get(self.cfg, "settings", "adaptive_threshold", default=0.18))
-
-        did_rerun = False
-        if r1["total_lines"] > 0 and r1["block_ratio"] >= thr:
-            self._apply_adaptive(f"nuclei block ratio {r1['block_ratio']:.2%}")
-            if self._should_rerun("nuclei") and not _INT.hard():
-                self.reruns["nuclei"] += 1
-                did_rerun = True
-                backoff = float(_cfg_get(self.cfg, "settings", "rerun_backoff", default=0.65))
-                self._apply_adaptive("nuclei rerun backoff", extra_backoff=backoff)
-                self._pause_before_rerun()
-                r2 = self._run_nuclei_once(targets, d, run_tag="_rerun")
-                main_txt = Path(r1["file_txt"])
-                merge_unique_lines(main_txt, [Path(r2["file_txt"])])
-                r1["findings"] = _count_lines(main_txt)
-                r1["rerun"] = r2
-                ok(f"Nuclei rerun merged → {main_txt.name} (total: {r1['findings']})")
-
-        checkpoint(self._cp("stage7_done"),
-                   [f"targets:{merged_count}", f"findings:{r1['findings']}"], "nuclei")
-        info(f"Nuclei targets: {merged_count:,}  | findings: {r1['findings']}")
-
-        self.summary["stage7"] = {
-            "status":          "done",
-            "targets":         merged_count,
-            "findings":        r1["findings"],
-            "file":            r1["file_txt"],
-            "file_json":       r1["file_json"],
-            "threads":         r1["threads"],
-            "rate":            r1["rate"],
-            "block_ratio":     r1["block_ratio"],
-            "severity_counts": r1.get("severity_counts", {}),
-            "template_path":   r1.get("template_path", "?"),
-            "did_rerun":       did_rerun,
+        checkpoint(self._cp("stage6_done"),
+                   [f"ports:{len(ports)}", f"udp:{len(udp_services)}",
+                    f"exploits:{exploit_count}", f"modules:{len(modules_run)}"], "service_enum")
+        self.summary["stage6"] = {
+            "status":       "done",
+            "target_ip":    ip,
+            "open_ports":   len(ports),
+            "ports":        ports,
+            "udp_ports":    [s["port"] for s in udp_services],
+            "nmap_file":    str(nmap_txt),
+            "searchsploit": {"count": exploit_count, "file": str(ss_txt) if ss_txt.exists() else ""},
+            "modules":      modules_run,
         }
-        if did_rerun:
-            self.summary["stage7"]["rerun"] = r1.get("rerun", {})
+        info(f"Service enum done — {len(ports)} TCP + {len(udp_services)} UDP ports, "
+             f"~{exploit_count} exploit matches, {len(modules_run)} enum modules")
+
+    def _udp_scan(self, ip: str, d: Path) -> list:
+        """nmap -sU ile en yaygın UDP portlarını tarar (SNMP, DNS, NTP, IKE,
+        NetBIOS, SIP…). Açık/open|filtered UDP servislerini döndürür."""
+        if not tool_exists("nmap"):
+            return []
+        top = int(_cfg_get(self.cfg, "settings", "udp_top_ports", default=50))
+        udp_txt = d / "nmap_udp.txt"
+        excl = _exclude_ports_arg(self.cfg, "nmap")
+        info(f"nmap UDP scan (top {top} ports)")
+        run_cmd(
+            f"nmap -sU -sV --top-ports {top} -T4 -Pn{excl} {ip} -oN {udp_txt}",
+            timeout=T["nmap"], log=self.log, label="nmap-udp", retries=0
+        )
+        if DRY_RUN:
+            sub("[DRY-RUN] örnek UDP portu varsayılıyor: 161 (snmp)")
+            return [{"port": "161", "proto": "udp", "service": "snmp", "version": ""}]
+        services = []
+        port_re = re.compile(r'^\s*(\d{1,5})/udp\s+(\S+)\s+(\S+)(?:\s+(.*))?$')
+        if udp_txt.exists():
+            for ln in udp_txt.read_text(errors="replace").splitlines():
+                m = port_re.match(strip_ansi(ln).rstrip())
+                if not m:
+                    continue
+                state = m.group(2).lower()
+                if "open" not in state:   # 'open' veya 'open|filtered'
+                    continue
+                services.append({"port": m.group(1), "proto": "udp",
+                                 "service": (m.group(3) or "").strip().lower(),
+                                 "version": (m.group(4) or "").strip()})
+        if services:
+            ok(f"UDP açık/olası portlar: {', '.join(s['port'] for s in services)}")
+        return services
+
+    # ── Stage 6 yardımcıları: servis parse + enumeration modülleri ─────────────
+    def _parse_open_services(self, nmap_txt: Path, ports: list) -> list:
+        """nmap normal çıktısından (port, proto, service, version) çıkar.
+        nmap satırı yoksa port numarasından iyi bilinen servisi tahmin eder."""
+        WELL_KNOWN = {
+            "21": "ftp", "22": "ssh", "23": "telnet", "25": "smtp", "53": "domain",
+            "80": "http", "110": "pop3", "111": "rpcbind", "135": "msrpc",
+            "139": "netbios-ssn", "143": "imap", "161": "snmp", "389": "ldap",
+            "443": "https", "445": "microsoft-ds", "1433": "ms-sql-s", "1521": "oracle",
+            "2049": "nfs", "3306": "mysql", "3389": "ms-wbt-server", "5432": "postgresql",
+            "5900": "vnc", "6379": "redis", "8080": "http-proxy", "8443": "https-alt",
+            "27017": "mongodb",
+        }
+        services = []
+        seen = set()
+        port_re = re.compile(r'^\s*(\d{1,5})/(tcp|udp)\s+(\S+)\s+(\S+)(?:\s+(.*))?$')
+        if nmap_txt and nmap_txt.exists():
+            for ln in nmap_txt.read_text(errors="replace").splitlines():
+                line = strip_ansi(ln).rstrip()
+                m = port_re.match(line)
+                if not m or "open" not in m.group(3).lower():
+                    continue
+                p = m.group(1)
+                services.append({
+                    "port": p, "proto": m.group(2),
+                    "service": (m.group(4) or "").strip().lower(),
+                    "version": (m.group(5) or "").strip(),
+                })
+                seen.add(p)
+        # nmap'te görünmeyen (ör. yalnız naabu'nun bulduğu) portlar için tahmin
+        for p in ports:
+            if p not in seen:
+                services.append({"port": p, "proto": "tcp",
+                                 "service": WELL_KNOWN.get(p, "unknown"), "version": ""})
+        return services
+
+    def _run_service_modules(self, ip: str, d: Path, services: list) -> list:
+        """Açık servislere göre ilgili Kali araçlarını koşullu çalıştırır.
+        Her modül çıktısını 06_services/enum_<ad>.txt olarak yazar."""
+        ran = []
+
+        def _svc_ports(*names):
+            names = [n.lower() for n in names]
+            return [s for s in services
+                    if any(n in s["service"] for n in names) or s["port"] in
+                    [pp for pp, nm in {
+                        "80":"http","443":"https","8080":"http","8443":"https",
+                        "8000":"http","8888":"http","445":"smb","139":"smb",
+                        "161":"snmp","21":"ftp","22":"ssh","2049":"nfs","111":"nfs",
+                    }.items() if nm in names]]
+
+        def _record(name, tool, out_file, note=""):
+            ran.append({"module": name, "tool": tool,
+                        "file": str(out_file) if Path(out_file).exists() else "",
+                        "note": note})
+
+        # ── WEB (nikto + gobuster) ────────────────────────────────────────────
+        web_svcs = _svc_ports("http", "https")
+        if web_svcs:
+            wl = (_cfg_get(self.cfg, "tools", "wordlist", default="") or "").strip()
+            for s in web_svcs[:3]:  # ilk 3 web portu
+                port = s["port"]
+                scheme = "https" if ("https" in s["service"] or port in ("443", "8443")) else "http"
+                base = f"{scheme}://{ip}:{port}"
+                if tool_exists("nikto"):
+                    info(f"nikto → {base}")
+                    of = d / f"enum_nikto_{port}.txt"
+                    run_cmd(f"nikto -h {base} -maxtime 300 -ask no -nointeractive -o {of} -Format txt",
+                            timeout=600, log=self.log, label=f"nikto-{port}", retries=0)
+                    _record("web/nikto", "nikto", of, base)
+                else:
+                    sub("nikto not found — web zafiyet taraması atlandı")
+                if tool_exists("gobuster") and (DRY_RUN or (wl and Path(wl).exists())):
+                    info(f"gobuster dir → {base}")
+                    of = d / f"enum_gobuster_{port}.txt"
+                    run_cmd(f"gobuster dir -u {base} -w {wl} -q -t 30 -k --no-error -o {of}",
+                            timeout=900, log=self.log, label=f"gobuster-{port}", retries=0)
+                    _record("web/gobuster", "gobuster", of, base)
+                elif tool_exists("gobuster"):
+                    sub("gobuster wordlist bulunamadı (config: tools.wordlist) — dizin taraması atlandı")
+
+        # ── SMB (enum4linux-ng + smbmap) ──────────────────────────────────────
+        if _svc_ports("smb", "microsoft-ds", "netbios-ssn"):
+            e4l = "enum4linux-ng" if tool_exists("enum4linux-ng") else ("enum4linux" if tool_exists("enum4linux") else "")
+            if e4l:
+                info(f"{e4l} → {ip} (SMB)")
+                of = d / "enum_smb_enum4linux.txt"
+                run_cmd(f"{e4l} -A {ip}", out_file=of, timeout=600,
+                        log=self.log, label="enum4linux", retries=0)
+                _record("smb/enum4linux", e4l, of)
+            else:
+                sub("enum4linux(-ng) not found — SMB enumeration atlandı")
+            if tool_exists("smbmap"):
+                info(f"smbmap → {ip}")
+                of = d / "enum_smb_smbmap.txt"
+                run_cmd(f"smbmap -H {ip}", out_file=of, timeout=300,
+                        log=self.log, label="smbmap", retries=0)
+                _record("smb/smbmap", "smbmap", of)
+
+        # ── SNMP (snmpwalk + onesixtyone) ─────────────────────────────────────
+        if _svc_ports("snmp"):
+            if tool_exists("onesixtyone"):
+                info(f"onesixtyone → {ip} (SNMP community brute)")
+                of = d / "enum_snmp_onesixtyone.txt"
+                run_cmd(f"onesixtyone {ip} public private manager",
+                        out_file=of, timeout=120, log=self.log, label="onesixtyone", retries=0)
+                _record("snmp/onesixtyone", "onesixtyone", of)
+            if tool_exists("snmpwalk"):
+                info(f"snmpwalk → {ip} (community: public)")
+                of = d / "enum_snmp_snmpwalk.txt"
+                run_cmd(f"snmpwalk -v2c -c public -t 5 {ip}",
+                        out_file=of, timeout=300, log=self.log, label="snmpwalk", retries=0)
+                _record("snmp/snmpwalk", "snmpwalk", of)
+            if not tool_exists("snmpwalk") and not tool_exists("onesixtyone"):
+                sub("snmp araçları bulunamadı (snmp paketi) — SNMP enumeration atlandı")
+
+        # ── SSH (ssh-audit) ───────────────────────────────────────────────────
+        ssh_svcs = _svc_ports("ssh")
+        if ssh_svcs and tool_exists("ssh-audit"):
+            port = ssh_svcs[0]["port"]
+            info(f"ssh-audit → {ip}:{port}")
+            of = d / "enum_ssh_audit.txt"
+            run_cmd(f"ssh-audit -p {port} {ip}", out_file=of, timeout=120,
+                    log=self.log, label="ssh-audit", retries=0)
+            _record("ssh/ssh-audit", "ssh-audit", of)
+        elif ssh_svcs:
+            sub("ssh-audit not found — SSH sıkılaştırma denetimi atlandı")
+
+        # ── FTP (anonim login kontrolü) ───────────────────────────────────────
+        ftp_svcs = _svc_ports("ftp")
+        if ftp_svcs and tool_exists("nmap"):
+            port = ftp_svcs[0]["port"]
+            info(f"nmap ftp-anon/ftp-bounce → {ip}:{port}")
+            of = d / "enum_ftp_anon.txt"
+            run_cmd(f"nmap -p {port} --script ftp-anon,ftp-bounce -Pn {ip} -oN {of}",
+                    timeout=180, log=self.log, label="ftp-anon", retries=0)
+            _record("ftp/anon", "nmap", of)
+
+        # ── NFS (showmount) ───────────────────────────────────────────────────
+        if _svc_ports("nfs") or _svc_ports("rpcbind"):
+            if tool_exists("showmount"):
+                info(f"showmount -e → {ip} (NFS exports)")
+                of = d / "enum_nfs_showmount.txt"
+                run_cmd(f"showmount -e {ip}", out_file=of, timeout=120,
+                        log=self.log, label="showmount", retries=0)
+                _record("nfs/showmount", "showmount", of)
+            else:
+                sub("showmount not found (nfs-common) — NFS export listesi atlandı")
+
+        # ── IPSec / IKE (ike-scan) — KATANA Faz 3 ─────────────────────────────
+        ike_svcs = [s for s in services
+                    if s["port"] == "500"
+                    or any(x in s["service"] for x in ("isakmp", "ike", "ipsec"))]
+        if ike_svcs and tool_exists("ike-scan"):
+            info(f"ike-scan → {ip} (IPSec/IKE sorgulama)")
+            of = d / "enum_ike_scan.txt"
+            run_cmd(f"ike-scan -M {ip}", out_file=of, timeout=120,
+                    log=self.log, label="ike-scan", retries=0)
+            _record("ipsec/ike-scan", "ike-scan", of)
+        elif ike_svcs:
+            sub("ike-scan not found — IPSec/IKE sorgulama atlandı")
+
+        # ── SSL/TLS (sslscan) — zayıf şifre / sertifika / protokol denetimi ───
+        TLS_PORTS = {"443", "8443", "993", "995", "465", "636", "989", "990", "5061", "8834"}
+        tls_svcs = [s for s in services
+                    if s["port"] in TLS_PORTS
+                    or any(x in s["service"] for x in ("https", "ssl", "tls", "imaps", "pop3s", "smtps"))]
+        # port bazında tekilleştir
+        seen_tls = set()
+        tls_svcs = [s for s in tls_svcs if not (s["port"] in seen_tls or seen_tls.add(s["port"]))]
+        if tls_svcs:
+            if tool_exists("sslscan"):
+                for s in tls_svcs[:5]:
+                    port = s["port"]
+                    info(f"sslscan → {ip}:{port} (TLS denetimi)")
+                    of = d / f"enum_ssl_{port}.txt"
+                    run_cmd(f"sslscan --no-colour {ip}:{port}", out_file=of,
+                            timeout=180, log=self.log, label=f"sslscan-{port}", retries=0)
+                    _record("tls/sslscan", "sslscan", of, f"{ip}:{port}")
+            else:
+                sub("sslscan not found — TLS denetimi atlandı")
+
+        # ── Web screenshot (gowitness) — görsel triyaj ────────────────────────
+        if web_svcs and tool_exists("gowitness"):
+            shot_dir = d / "screenshots"
+            shot_dir.mkdir(parents=True, exist_ok=True)
+            for s in web_svcs[:5]:
+                port = s["port"]
+                scheme = "https" if ("https" in s["service"] or port in ("443", "8443")) else "http"
+                url = f"{scheme}://{ip}:{port}"
+                info(f"gowitness → {url}")
+                run_cmd(f"gowitness scan single -u {url} --screenshot-path {shot_dir}",
+                        timeout=120, log=self.log, label=f"gowitness-{port}", retries=0)
+            _record("web/screenshot", "gowitness", shot_dir, f"{len(web_svcs[:5])} URL")
+        elif web_svcs:
+            sub("gowitness not found — web ekran görüntüsü atlandı")
+
+        if ran:
+            ok(f"Servis modülleri çalıştı: " + ", ".join(sorted({r['module'] for r in ran})))
+        else:
+            sub("Eşleşen servise özel modül yok (ya da araçlar kurulu değil)")
+        return ran
 
     # ── HTML Report ───────────────────────────────────────────────────────────
     def _read_text_safe(self, p: Path, limit_bytes: int = 50_000_000) -> str:
@@ -2186,117 +2034,8 @@ class OneAttackPipeline:
         except Exception as e:
             return f"[ERROR reading {p}: {e}]\n"
 
-    def _parse_nuclei_by_severity(self, txt: str) -> dict:
-        """
-        Nuclei çıktısını severity'e göre grupla.
-        Her satırı yapısal dict'e çevir: {sev, template, host, line_raw}
-        """
-        groups = {"critical": [], "high": [], "medium": [], "low": [], "info": [], "other": []}
-        for raw_line in txt.splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            m = re.search(r'\[(critical|high|medium|low|info)\]', line, re.I)
-            sev = m.group(1).lower() if m else "other"
-            # template adını çıkar: [template-name]
-            tpl_m = re.search(r'^\[([^\]]+)\]', line)
-            tpl   = tpl_m.group(1) if tpl_m else ""
-            # URL çıkar
-            url_m = re.search(r'https?://\S+', line)
-            url   = url_m.group(0).rstrip("[]()") if url_m else ""
-            groups[sev].append({"line": line, "template": tpl, "url": url})
-        return groups
-
-    def _parse_dalfox_findings(self, txt: str) -> list:
-        """
-        Dalfox çıktısını parse et.
-        Her bulgu için: {line_raw, poc_url, param, payload_type}
-        PoC URL'yi payload'dan arındırarak güvenli gösterim URL'si üret.
-        """
-        findings = []
-        for raw_line in txt.splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-
-            # Dalfox çıktı formatları:
-            # [POC][G] GET http://... / [POC][R] Reflected ...
-            # [V] Verified ... http://...
-            poc_type = ""
-            if "[POC]" in line:
-                if "[G]" in line:  poc_type = "GET"
-                elif "[R]" in line: poc_type = "Reflected"
-                elif "[V]" in line: poc_type = "Verified"
-                else:               poc_type = "POC"
-            elif line.startswith("[V]") or "[Verified]" in line:
-                poc_type = "Verified"
-
-            # Ham URL (payload içerebilir)
-            url_m = re.search(r'https?://\S+', line)
-            raw_url = url_m.group(0).rstrip("[](),") if url_m else ""
-
-            # Güvenli görüntüleme URL'si: payload kısmını temizle
-            # query param'daki XSS payload değerlerini "<PAYLOAD>" ile değiştir
-            safe_url = raw_url
-            if raw_url:
-                try:
-                    p = urlparse(raw_url)
-                    qs = parse_qsl(p.query, keep_blank_values=True)
-                    # XSS belirteçlerini içeren param değerlerini maskele
-                    _xss_indicators = re.compile(
-                        r'<|>|script|alert|onerror|onload|javascript|svg|img|'
-                        r'&#|%3c|%3e|prompt|confirm|eval|document\.', re.I)
-                    clean_qs = []
-                    for k, v in qs:
-                        if _xss_indicators.search(v):
-                            clean_qs.append((k, "[XSS_PAYLOAD]"))
-                        else:
-                            clean_qs.append((k, v))
-                    safe_url = urlunparse((
-                        p.scheme, p.netloc, p.path, p.params,
-                        urlencode(clean_qs), ""
-                    ))
-                except Exception:
-                    safe_url = raw_url
-
-            # Parametre adını çıkar
-            param_m = re.search(r'(?:param|parameter)[=:\s]+([a-zA-Z0-9_\-]+)', line, re.I)
-            if not param_m:
-                # URL'den ilk değişen param'ı bul
-                try:
-                    p2 = urlparse(raw_url)
-                    qs2 = parse_qsl(p2.query, keep_blank_values=True)
-                    _xss_ind2 = re.compile(r'<|>|script|alert|onerror', re.I)
-                    for k2, v2 in qs2:
-                        if _xss_ind2.search(v2):
-                            param_m = type("m", (), {"group": lambda self, n: k2})()
-                            break
-                except Exception:
-                    pass
-            param = param_m.group(1) if param_m and hasattr(param_m, "group") else ""
-
-            findings.append({
-                "line":     line,
-                "poc_type": poc_type,
-                "raw_url":  raw_url,
-                "safe_url": safe_url,
-                "param":    param,
-            })
-        return findings
-
     def build_full_report(self) -> Path:
         rp = self.out / "oneattack_full_report.html"
-
-        xss_file    = Path(self.summary.get("stage6", {}).get("file", "")) if isinstance(self.summary.get("stage6", {}), dict) else None
-        nuclei_file = Path(self.summary.get("stage7", {}).get("file", "")) if isinstance(self.summary.get("stage7", {}), dict) else None
-
-        xss_raw_txt  = self._read_text_safe(xss_file)    if xss_file    else ""
-        nuclei_txt   = self._read_text_safe(nuclei_file) if nuclei_file else ""
-
-        # Parse
-        nuc_groups   = self._parse_nuclei_by_severity(nuclei_txt)
-        nuc_severity = self.summary.get("stage7", {}).get("severity_counts", {})
-        xss_findings = self._parse_dalfox_findings(xss_raw_txt)
 
         stage4   = self._cp("stage4_urls")
         urls_txt = self._read_text_safe(stage4)
@@ -2309,11 +2048,8 @@ class OneAttackPipeline:
             except Exception as e:
                 return f"[JSON error: {e}]"
 
-        _s3_count    = esc(str((self.summary.get("stage3") or {}).get("count", "?")))
-        _s4_count    = esc(str((self.summary.get("stage4") or {}).get("count", "?")))
-        _s6_findings = esc(str((self.summary.get("stage6") or {}).get("total_findings", "?")))
-        _s7_findings = esc(str((self.summary.get("stage7") or {}).get("findings", "?")))
-        _tpl_path    = esc(str((self.summary.get("stage7") or {}).get("template_path", "?")))
+        _s3_count = esc(str((self.summary.get("stage3") or {}).get("count", "?")))
+        _s4_count = esc(str((self.summary.get("stage4") or {}).get("count", "?")))
 
         meta = {
             "target":               self.target,
@@ -2325,192 +2061,6 @@ class OneAttackPipeline:
             "stages":               self.summary,
         }
 
-        sev_colors = {
-            "critical": "#ff4444", "high": "#ff7700",
-            "medium":   "#ffcc00", "low":  "#4499ff",
-            "info":     "#666e7a", "other": "#555e6a",
-        }
-
-        def _sev_badge(sev: str, cnt: int) -> str:
-            if cnt == 0:
-                return ""
-            col = sev_colors.get(sev, "#888")
-            return (f'<span style="background:{col};color:#fff;padding:3px 10px;'
-                    f'border-radius:999px;font-size:11px;font-weight:bold;margin:2px">'
-                    f'{sev.upper()} {cnt}</span>')
-
-        # Sadece critical/high/medium/low göster — info default gizli
-        sev_badges = "".join([
-            _sev_badge(s, nuc_severity.get(s, 0))
-            for s in ["critical", "high", "medium", "low"]
-        ])
-        info_cnt = nuc_severity.get("info", 0)
-        if info_cnt > 0:
-            sev_badges += (
-                f'<span style="background:#2a2a3a;color:#666e7a;padding:3px 10px;'
-                f'border-radius:999px;font-size:11px;margin:2px" title="info findings hidden by default">'
-                f'INFO {info_cnt} (hidden)</span>'
-            )
-
-        # ── Nuclei bölümü: info kapalı, diğerleri açık ───────────────────────
-        def _nuclei_section_html() -> str:
-            parts = []
-            # Önemli severity'ler önce
-            for sev in ["critical", "high", "medium", "low"]:
-                items = nuc_groups.get(sev, [])
-                if not items:
-                    continue
-                col      = sev_colors[sev]
-                is_open  = "open" if sev in ("critical", "high", "medium") else ""
-                rows = []
-                for it in items:
-                    tpl  = esc(it.get("template", ""))
-                    url  = it.get("url", "")
-                    line = esc(it.get("line", ""))
-                    url_html = (
-                        f'<a href="{esc(url)}" target="_blank" rel="noopener noreferrer" '
-                        f'style="color:#7dd3fc;word-break:break-all">{esc(url)}</a>'
-                    ) if url else ""
-                    rows.append(
-                        f'<tr>'
-                        f'<td style="padding:4px 8px;color:{col};font-weight:bold;white-space:nowrap">'
-                        f'[{sev.upper()}]</td>'
-                        f'<td style="padding:4px 8px;color:#a8b4c4">{tpl}</td>'
-                        f'<td style="padding:4px 8px">{url_html if url_html else f"<code>{line}</code>"}</td>'
-                        f'</tr>'
-                    )
-                table = (
-                    '<table style="width:100%;border-collapse:collapse;font-size:12px">'
-                    '<thead><tr>'
-                    '<th style="text-align:left;padding:4px 8px;color:#64748b">Sev</th>'
-                    '<th style="text-align:left;padding:4px 8px;color:#64748b">Template</th>'
-                    '<th style="text-align:left;padding:4px 8px;color:#64748b">URL / Detail</th>'
-                    '</tr></thead><tbody>'
-                    + "".join(rows)
-                    + '</tbody></table>'
-                )
-                parts.append(
-                    f'<details {is_open}>'
-                    f'<summary style="color:{col};font-weight:bold;cursor:pointer;padding:6px 0">'
-                    f'[{sev.upper()}] — {len(items)} findings</summary>'
-                    f'<div style="margin-top:6px">{table}</div>'
-                    f'</details>'
-                )
-
-            # info: varsayılan KAPALI, çok fazla gürültü
-            info_items = nuc_groups.get("info", [])
-            if info_items:
-                rows_info = []
-                for it in info_items:
-                    tpl  = esc(it.get("template", ""))
-                    url  = it.get("url", "")
-                    line = esc(it.get("line", ""))
-                    url_html = (
-                        f'<a href="{esc(url)}" target="_blank" rel="noopener noreferrer" '
-                        f'style="color:#7dd3fc">{esc(url)}</a>'
-                    ) if url else f"<code>{line}</code>"
-                    rows_info.append(
-                        f'<tr><td style="padding:3px 8px;color:#666e7a">[INFO]</td>'
-                        f'<td style="padding:3px 8px;color:#555e6a">{tpl}</td>'
-                        f'<td style="padding:3px 8px;color:#555e6a">{url_html}</td></tr>'
-                    )
-                table_info = (
-                    '<table style="width:100%;border-collapse:collapse;font-size:11px">'
-                    '<thead><tr>'
-                    '<th style="text-align:left;padding:3px 8px;color:#3a3a4a">Sev</th>'
-                    '<th style="text-align:left;padding:3px 8px;color:#3a3a4a">Template</th>'
-                    '<th style="text-align:left;padding:3px 8px;color:#3a3a4a">URL</th>'
-                    '</tr></thead><tbody>'
-                    + "".join(rows_info)
-                    + '</tbody></table>'
-                )
-                parts.append(
-                    f'<details>'  # kapalı başlıyor
-                    f'<summary style="color:#555e6a;cursor:pointer;padding:6px 0;font-size:12px">'
-                    f'[INFO] — {len(info_items)} findings (click to expand, usually noise)</summary>'
-                    f'<div style="margin-top:4px">{table_info}</div>'
-                    f'</details>'
-                )
-
-            return "\n".join(parts) if parts else '<p style="color:#555e6a">(no findings)</p>'
-
-        # ── XSS bölümü ───────────────────────────────────────────────────────
-        _UNSAFE_PROTO = re.compile(r'^(javascript|data|vbscript)\s*:', re.I)
-
-        def _safe_href(url: str) -> str:
-            """
-            URL'yi href'e koymak güvenli mi?
-            - https:// veya http:// ile başlıyorsa → doğrudan tıklanabilir link.
-              Payload query string içinde olsa da href attribute'unda çalışmaz,
-              browser URL'yi hedef siteye GETler — rapor içinde execute etmez.
-            - javascript: / data: / vbscript: → href'e girmesin, sadece metin göster.
-            """
-            stripped = url.strip()
-            if _UNSAFE_PROTO.match(stripped):
-                return ""   # tıklanabilir yapma
-            if stripped.startswith(("https://", "http://")):
-                return stripped
-            return ""
-
-        def _xss_section_html() -> str:
-            if not xss_findings:
-                return '<p style="color:#555e6a">(no XSS findings)</p>'
-
-            rows = []
-            for idx, f in enumerate(xss_findings):
-                poc_type = esc(f.get("poc_type", ""))
-                param    = esc(f.get("param", ""))
-                raw_url  = f.get("raw_url", "")
-                line_raw = esc(f.get("line", ""))
-
-                row_col = (
-                    "#ff4444" if f.get("poc_type") == "Verified" else
-                    "#ff7700" if f.get("poc_type") in ("GET", "Reflected") else
-                    "#ffcc00"
-                )
-
-                # Ham PoC URL'yi doğrudan link yap — sadece javascript:/data: engelle
-                clickable_href = _safe_href(raw_url)
-
-                if clickable_href:
-                    url_cell = (
-                        f'<a href="{esc(clickable_href)}" target="_blank" '
-                        f'rel="noopener noreferrer" '
-                        f'style="color:#7dd3fc;word-break:break-all;font-size:11px">'
-                        f'{esc(raw_url)}'
-                        f'</a>'
-                    )
-                elif raw_url:
-                    # javascript: veya data: payload — tıklanamaz metin olarak göster
-                    url_cell = (
-                        f'<code style="font-size:10px;color:#e06c75;word-break:break-all;'
-                        f'user-select:all">{esc(raw_url)}</code>'
-                        f'<span style="color:#555;font-size:10px;margin-left:6px">'
-                        f'[javascript:/data: — copy manually]</span>'
-                    )
-                else:
-                    url_cell = f'<code style="color:#555">{line_raw}</code>'
-
-                rows.append(
-                    f'<tr style="border-bottom:1px solid #1a2030">'
-                    f'<td style="padding:8px;color:{row_col};font-weight:bold;'
-                    f'white-space:nowrap;vertical-align:top">#{idx+1} {poc_type}</td>'
-                    f'<td style="padding:8px;color:#a8b4c4;vertical-align:top">{param or "?"}</td>'
-                    f'<td style="padding:8px;vertical-align:top">{url_cell}</td>'
-                    f'</tr>'
-                )
-
-            return (
-                '<table style="width:100%;border-collapse:collapse;font-size:12px">'
-                '<thead style="background:#0b1220"><tr>'
-                '<th style="text-align:left;padding:8px;color:#64748b">Type</th>'
-                '<th style="text-align:left;padding:8px;color:#64748b">Param</th>'
-                '<th style="text-align:left;padding:8px;color:#64748b">PoC URL</th>'
-                '</tr></thead><tbody>'
-                + "".join(rows)
-                + '</tbody></table>'
-            )
-
         html_doc = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -2519,7 +2069,7 @@ class OneAttackPipeline:
 <meta http-equiv="Content-Security-Policy"
       content="default-src 'none'; style-src 'unsafe-inline'; script-src 'none';
                img-src data:; connect-src 'none'; form-action 'none';" />
-<title>OneAttack v6.6 Report — {esc(self.target)}</title>
+<title>OneAttack Report — {esc(self.target)}</title>
 <style>
   * {{ box-sizing: border-box; }}
   body {{ font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial;
@@ -2539,23 +2089,12 @@ class OneAttackPipeline:
   .stat .label {{ font-size: 11px; color: #4a5568; text-transform: uppercase;
                   letter-spacing: .08em; margin-bottom: 4px; }}
   .stat .value {{ font-size: 28px; font-weight: 700; color: #e2e8f0; }}
-  .pill   {{ display: inline-block; padding: 3px 10px; border-radius: 999px;
-             background: #111b2a; border: 1px solid #1f2a37;
-             font-size: 11px; color: #94a3b8; }}
-  details summary {{ padding: 6px 0; user-select: none; }}
-  details + details {{ margin-top: 4px; }}
-  table   {{ border-spacing: 0; }}
-  tr:hover td {{ background: rgba(255,255,255,.02); }}
-  a {{ text-decoration: none; }}
-  a:hover {{ text-decoration: underline; }}
   code {{ background: #0b1220; padding: 2px 5px; border-radius: 4px; }}
-  .xss-badge {{ display:inline-block; padding:2px 8px; border-radius:6px;
-                font-size:10px; font-weight:bold; margin-right:4px; }}
 </style>
 </head>
 <body>
 
-<h1>OneAttack v6.6 — Security Report</h1>
+<h1>OneAttack — Security Report</h1>
 <div class="muted">
   Target: <strong style="color:#e2e8f0">{esc(self.target)}</strong>
   &nbsp;·&nbsp; {esc(self.ts)}
@@ -2571,43 +2110,6 @@ class OneAttackPipeline:
   <div class="stat">
     <div class="label">Total URLs</div>
     <div class="value">{_s4_count}</div>
-  </div>
-  <div class="stat">
-    <div class="value" style="color:{'#ff4444' if int((self.summary.get('stage6') or {{}}).get('total_findings') or 0) > 0 else '#e2e8f0'}">{_s6_findings}</div>
-    <div class="label">XSS Findings</div>
-  </div>
-  <div class="stat">
-    <div class="value" style="color:{'#ff4444' if int((self.summary.get('stage7') or {{}}).get('findings') or 0) > 0 else '#e2e8f0'}">{_s7_findings}</div>
-    <div class="label">Nuclei Findings</div>
-  </div>
-</div>
-
-<!-- Nuclei severity overview -->
-<div class="card">
-  <h2>Nuclei — Severity Overview</h2>
-  <div style="margin: 4px 0 10px">{sev_badges if sev_badges else '<span class="muted">No findings</span>'}</div>
-  <div class="muted">Templates: {_tpl_path} &nbsp;·&nbsp; Source: {esc(str(nuclei_file))}</div>
-</div>
-
-<!-- Nuclei findings (info collapsed) -->
-<div class="card">
-  <h2>Nuclei — Findings</h2>
-  <div class="scroll">
-    {_nuclei_section_html()}
-  </div>
-</div>
-
-<!-- XSS findings — safe table, no live payloads -->
-<div class="card">
-  <h2>XSS — Dalfox Findings</h2>
-  <div style="background:#1a0a0a;border:1px solid #3a1a1a;border-radius:8px;
-              padding:8px 12px;margin-bottom:12px;font-size:12px;color:#f87171">
-    ⚠ PoC URL'leri doğrudan tıklanabilir — yeni sekmede hedef siteye açılır.
-    <code>javascript:</code> / <code>data:</code> payload'ları tıklanamaz metin olarak gösterilir.
-    Rapor kendi içinde hiçbir payload execute etmez (CSP: script-src 'none').
-  </div>
-  <div class="scroll">
-    {_xss_section_html()}
   </div>
 </div>
 
@@ -2707,30 +2209,33 @@ class OneAttackPipeline:
             print(f"  {C.BLUE}FULL Report : {full_report}{C.RESET}")
         print(f"  {C.BLUE}Log         : {self.out}/pipeline.log{C.RESET}\n")
 
-        # v6.5: findings özeti
-        xss_cnt = (self.summary.get("stage6") or {}).get("total_findings", 0)
-        nuc_cnt = (self.summary.get("stage7") or {}).get("findings", 0)
-        nuc_sev = (self.summary.get("stage7") or {}).get("severity_counts", {})
         # v6.8: web olmayan IP hedefleri için nmap açık port / servis bulguları
-        port_cnt = svuln_cnt = 0
+        port_cnt = svuln_cnt = exploit_cnt = cvss_cnt = 0
+        cvss_by = {}
         try:
             import report_builder as _rb
             _nm = _rb._parse_nmap(self.out)
             port_cnt  = len(_nm.get("ports", []))
             svuln_cnt = len(_nm.get("vulns", []))
+            exploit_cnt = len(_rb._parse_searchsploit(self.out).get("exploits", []))
+            _cv = _rb._parse_cvss(self.out)
+            cvss_cnt = len(_cv.get("findings", []))
+            cvss_by  = _cv.get("by_severity", {})
         except Exception:
             pass
-        if xss_cnt or nuc_cnt or port_cnt or svuln_cnt:
+        if port_cnt or svuln_cnt or exploit_cnt or cvss_cnt:
             print(f"\n{C.RED}{C.BOLD}  ⚠  FINDINGS SUMMARY{C.RESET}")
             if port_cnt:
-                print(f"  {C.RED}Open Ports    : {port_cnt}{C.RESET}")
+                print(f"  {C.RED}Open Ports       : {port_cnt}{C.RESET}")
+            if cvss_cnt:
+                sev_str = " | ".join(f"{s.upper()}:{len(cvss_by.get(s, []))}"
+                                     for s in ["critical","high","medium","low"]
+                                     if cvss_by.get(s))
+                print(f"  {C.RED}CVE (CVSS v3.1)  : {cvss_cnt}  [{sev_str}]{C.RESET}")
             if svuln_cnt:
-                print(f"  {C.RED}Service Vulns : {svuln_cnt}  (nmap NSE){C.RESET}")
-            if xss_cnt:
-                print(f"  {C.RED}XSS (Dalfox)  : {xss_cnt}{C.RESET}")
-            if nuc_cnt:
-                sev_str = " | ".join([f"{k.upper()}:{v}" for k, v in nuc_sev.items() if v > 0])
-                print(f"  {C.RED}Nuclei        : {nuc_cnt}  [{sev_str}]{C.RESET}")
+                print(f"  {C.RED}Service Vulns    : {svuln_cnt}  (nmap NSE){C.RESET}")
+            if exploit_cnt:
+                print(f"  {C.RED}Exploit Matches  : {exploit_cnt}  (searchsploit){C.RESET}")
             print()
 
     # ── Stage 0 — URL seed ────────────────────────────────────────────────────
@@ -2775,17 +2280,16 @@ class OneAttackPipeline:
         all_s = {
             1: self.stage1_oneattack,      2: self.stage2_subdomains,
             3: self.stage3_alive,      4: self.stage4_urls,
-            5: self.stage5_categorise, 6: self.stage6_xss,
-            7: self.stage7_nuclei,
+            5: self.stage5_categorise, 6: self.stage6_service_enum,
         }
         if self.url_targets:
             if (not self.resume or not self._cp_ok("stage1_done")) and (not stages or 1 in stages):
                 self.stage1_oneattack()
             if not self.resume or not self._cp_ok("stage3_alive"):
                 self.stage0_seed_urls()
-            run_stages = stages or [4, 5, 6, 7]
+            run_stages = stages or [4, 5]
         else:
-            run_stages = stages or list(range(1, 8))
+            run_stages = stages or list(range(1, 7))
         try:
             for n in run_stages:
                 if _INT.hard():
@@ -2836,8 +2340,7 @@ def main():
     ╚═════╝ ╚═╝  ╚═══╝╚══════╝╚═╝  ╚═╝   ╚═╝      ╚═╝   ╚═╝  ╚═╝ ╚═════╝╚═╝  ╚═╝
   ╔══════════════════════════════════════════════════════╗
   ║  OneAttack Sequential Scanner v6.0                      ║
-  ║  Attack → Subs → Alive → URLs → Cats → XSS → Nuclei   ║
-  ║  +template-discovery · +severity-filter · +BXSS      ║
+  ║  Attack → Subs → Alive → URLs → Cats → Services       ║
   ╚══════════════════════════════════════════════════════╝{C.RESET}""")
 
     p = argparse.ArgumentParser(description="OneAttack Bug Bounty Scanner v6.5")
@@ -2850,32 +2353,24 @@ def main():
     p.add_argument("-U", "--url-file",  dest="url_file", metavar="FILE")
     p.add_argument("--single",          dest="single", metavar="TARGET")
     p.add_argument("-s", "--stages",    nargs="+", type=int)
-    for i in range(1, 8):
+    for i in range(1, 7):
         p.add_argument(f"--stage{i}", action="store_true", help=f"Run only stage {i}")
     p.add_argument("--resume",          action="store_true")
     p.add_argument("--no-legal",        action="store_true")
-    p.add_argument("--auto-nuclei",     action="store_true")
-    p.add_argument("--auto-xss",        action="store_true")
+    p.add_argument("--dry-run",         action="store_true", dest="dry_run",
+                   help="Simülasyon: hiçbir araç çalıştırılmaz, sadece çalışacak komutları gösterir")
+    p.add_argument("--no-host-discovery", action="store_true", dest="no_host_disc",
+                   help="CIDR hedeflerini canlı host'lara genişletme (nmap -sn ping sweep'i atla)")
     p.add_argument("--config",          default=str(CFG_FILE))
-    # v6.5: CLI overrides
-    p.add_argument("--nuclei-templates", dest="nuclei_templates", default=None,
-                   help="Override nuclei template path (e.g. /root/nuclei-templates)")
-    p.add_argument("--severity",        dest="severity", default=None,
-                   help="Nuclei severity filter (e.g. critical,high,medium)")
-    p.add_argument("--blind",           dest="blind_cb", default=None,
-                   help="Blind XSS callback URL for Dalfox")
     args = p.parse_args()
+
+    global DRY_RUN
+    DRY_RUN = bool(args.dry_run)
+    if DRY_RUN:
+        print(f"{C.YELLOW}{C.BOLD}  ⚙  DRY-RUN modu — hiçbir tarama gerçekten çalıştırılmayacak.{C.RESET}")
 
     cfg = load_config(Path(args.config))
     default_scheme = (_cfg_get(cfg, "settings", "default_scheme", default="https") or "https").strip()
-
-    # v6.5: CLI → config override
-    if args.nuclei_templates:
-        cfg.setdefault("tools", {})["nuclei_templates"] = args.nuclei_templates
-    if args.severity:
-        cfg.setdefault("tools", {})["nuclei_severity"] = args.severity
-    if args.blind_cb:
-        cfg.setdefault("tools", {})["blind_xss_callback"] = args.blind_cb
 
     url_targets = []
     if args.single:
@@ -2895,7 +2390,7 @@ def main():
     url_targets = [u for u in url_targets if u]
     url_targets = list(dict.fromkeys(url_targets))
 
-    stage_flags = [i for i in range(1, 8) if getattr(args, f"stage{i}")]
+    stage_flags = [i for i in range(1, 7) if getattr(args, f"stage{i}")]
     if stage_flags and args.stages:
         stages = sorted(set(stage_flags + list(args.stages)))
     elif stage_flags:
@@ -2924,6 +2419,33 @@ def main():
             err("-d/--domain, -t/--targets veya -iL/--target-list gerekli (ya da -u/--single ile URL)")
             sys.exit(1)
 
+    # ── Scope enforcement: out_of_scope_ips ile kesişen hedefleri çıkar ────────
+    oos = _cfg_get(cfg, "scope", "out_of_scope_ips", default=[]) or []
+    if oos:
+        kept, dropped = [], []
+        for t in targets:
+            if _is_ip_target(t) and _ip_in_scope_exclusions(t, oos):
+                dropped.append(t)
+            else:
+                kept.append(t)
+        for t in dropped:
+            warn(f"KAPSAM DIŞI (scope.out_of_scope_ips) — atlanıyor: {t}")
+        if dropped:
+            info(f"Scope enforcement: {len(dropped)} hedef kapsam dışı bırakıldı, {len(kept)} kaldı")
+        targets = kept
+        if not targets:
+            err("Tüm hedefler kapsam dışı (scope.out_of_scope_ips) — çıkılıyor"); sys.exit(1)
+
+    # ── Host discovery: CIDR hedeflerini canlı IP'lere genişlet ────────────────
+    if not args.no_host_disc and any("/" in t for t in targets):
+        targets = _expand_cidr_live_hosts(targets, cfg)
+        # genişletme sonrası scope tekrar uygula (canlı IP kapsam dışı olabilir)
+        if oos:
+            targets = [t for t in targets
+                       if not (_is_ip_target(t) and _ip_in_scope_exclusions(t, oos))]
+        if not targets:
+            err("Host discovery sonrası taranacak hedef kalmadı — çıkılıyor"); sys.exit(1)
+
     # Birden fazla hedef varsa url_targets (seed) tek bir hedefe ait olduğundan
     # yalnızca tekil hedef modunda uygulanır.
     multi = len(targets) > 1
@@ -2947,8 +2469,6 @@ def main():
             OneAttackPipeline(
                 tgt, cfg,
                 resume=args.resume,
-                auto_nuclei=args.auto_nuclei,
-                auto_xss=args.auto_xss,
                 url_targets=url_targets if (url_targets and not multi) else None,
             ).run(stages=stages)
         except SystemExit:

@@ -40,18 +40,6 @@ def _safe_json(data) -> str:
     raw = raw.replace('<', r'\u003c').replace('>', r'\u003e').replace('&', r'\u0026')
     return raw
 
-# ── XSS URL safety ────────────────────────────────────────────────────────────
-_UNSAFE_PROTO = re.compile(r'^\s*(javascript|data|vbscript)\s*:', re.I)
-
-def _safe_href(url: str) -> str:
-    s = url.strip()
-    if _UNSAFE_PROTO.match(s):
-        return ""
-    if s.startswith(("https://", "http://")):
-        return s
-    return ""
-
-
 # ── Data parsers ───────────────────────────────────────────────────────────────
 def _parse_oneattack(d: Path) -> dict:
     probe = {}
@@ -68,8 +56,116 @@ def _parse_oneattack(d: Path) -> dict:
         "wafw00f":   _read(d / "01_oneattack" / "wafw00f.txt"),
         "harvester": _read(d / "01_oneattack" / "theharvester.xml") or _read(d / "01_oneattack" / "theharvester.json"),
         "shodan":    _read(d / "01_oneattack" / "shodan.txt"),
+        "dns_email": _read(d / "01_oneattack" / "dns_email.txt"),
+        "asn":       _read(d / "01_oneattack" / "asn.txt"),
         "probe":     probe,
     }
+
+def _parse_searchsploit(d: Path) -> dict:
+    """06_services/searchsploit.txt (searchsploit --nmap çıktısı) → olası
+    exploit eşleşmeleri. IP hedeflerinde servis versiyonlarına bağlı
+    Exploit-DB kayıtlarını rapora taşır."""
+    raw = _read(d / "06_services" / "searchsploit.txt")
+    exploits = []
+    if not raw:
+        return {"exploits": exploits, "raw": raw}
+    # searchsploit tablo satırları: "Exploit Title | path/to/exploit"
+    for ln in raw.splitlines():
+        line = re.sub(r'\x1b\[[0-9;]*m', '', ln).rstrip()
+        m = re.match(r'^\s*(.+?)\s*\|\s*((?:exploits|shellcodes)/\S+)\s*$', line, re.I)
+        if m:
+            title = m.group(1).strip()
+            path  = m.group(2).strip()
+            if title.lower() in ("exploit title", "shellcode title"):
+                continue
+            exploits.append({"title": title, "path": path})
+    # tekilleştir
+    seen, uniq = set(), []
+    for e in exploits:
+        k = (e["title"], e["path"])
+        if k not in seen:
+            seen.add(k); uniq.append(e)
+    return {"exploits": uniq, "raw": raw}
+
+def _cvss_severity(score: float) -> str:
+    """CVSS v3.1 skorunu önem derecesine çevirir."""
+    if score >= 9.0: return "critical"
+    if score >= 7.0: return "high"
+    if score >= 4.0: return "medium"
+    if score > 0.0:  return "low"
+    return "none"
+
+def _parse_cvss(d: Path) -> dict:
+    """nmap NSE (vulners) çıktısından CVE + CVSS v3.1 skorlarını çıkarır.
+    KATANA Faz 5 (CVSS v3.1 skorlama) için."""
+    raw = _read(d / "06_services" / "nmap_services.txt") or _read(d / "01_oneattack" / "nmap.txt")
+    findings = []
+    if not raw:
+        return {"findings": [], "by_severity": {}}
+    # vulners satır formatı: "CVE-2021-1234    7.5    https://vulners.com/... [*EXPLOIT*]"
+    cve_re = re.compile(r'(CVE-\d{4}-\d+)\s+(\d{1,2}(?:\.\d)?)\s+(https?://\S+)?(\s*\*EXPLOIT\*)?', re.I)
+    cur_port = "host"
+    port_line = re.compile(r'^\s*(\d{1,5})/(tcp|udp)\s+open')
+    seen = set()
+    for ln in raw.splitlines():
+        line = re.sub(r'\x1b\[[0-9;]*m', '', ln)
+        pm = port_line.match(line)
+        if pm:
+            cur_port = f"{pm.group(1)}/{pm.group(2)}"
+            continue
+        m = cve_re.search(line)
+        if m:
+            cve = m.group(1).upper()
+            try:
+                score = float(m.group(2))
+            except ValueError:
+                continue
+            if cve in seen:
+                continue
+            seen.add(cve)
+            findings.append({
+                "cve": cve, "cvss": score, "severity": _cvss_severity(score),
+                "port": cur_port, "exploit": bool(m.group(4)),
+                "url": (m.group(3) or f"https://nvd.nist.gov/vuln/detail/{cve}"),
+            })
+    # skora göre azalan sırala
+    findings.sort(key=lambda x: -x["cvss"])
+    by_sev = {}
+    for f in findings:
+        by_sev.setdefault(f["severity"], []).append(f)
+    return {"findings": findings, "by_severity": by_sev}
+
+def _parse_service_enum(d: Path) -> list:
+    """06_services/enum_*.txt → servise özel enumeration modül çıktıları.
+    Her dosya bir modül (nikto, enum4linux, snmpwalk, ...) çıktısıdır."""
+    sd = d / "06_services"
+    if not sd.exists():
+        return []
+    # dosya adı → okunabilir etiket eşlemesi
+    label_map = {
+        "nikto":       "🌐 Nikto (web)",
+        "gobuster":    "📂 Gobuster (dizin)",
+        "smb_enum4linux": "🗄️ enum4linux (SMB)",
+        "smb_smbmap":  "🗄️ smbmap (SMB)",
+        "snmp_snmpwalk": "📡 snmpwalk (SNMP)",
+        "snmp_onesixtyone": "📡 onesixtyone (SNMP)",
+        "ssh_audit":   "🔑 ssh-audit (SSH)",
+        "ftp_anon":    "📁 ftp-anon (FTP)",
+        "nfs_showmount": "🗂️ showmount (NFS)",
+        "ssl":         "🔐 sslscan (TLS)",
+        "ike_scan":    "🔗 ike-scan (IPSec/IKE)",
+    }
+    modules = []
+    for f in sorted(sd.glob("enum_*.txt")):
+        raw = _read(f)
+        if not raw or not raw.strip():
+            continue
+        key = f.stem[len("enum_"):]
+        # port sonekini ayıkla (enum_nikto_8080 → nikto)
+        base = re.sub(r'_\d+$', '', key)
+        label = label_map.get(base, base.replace("_", " "))
+        modules.append({"id": f.stem, "label": label, "file": f.name, "raw": raw})
+    return modules
 
 def _parse_nmap(d: Path) -> dict:
     """01_oneattack/nmap.txt (nmap -oN normal çıktısı) → yapılandırılmış
@@ -114,6 +210,25 @@ def _parse_nmap(d: Path) -> dict:
                     "cve":    cve_m.group(0) if cve_m else "",
                     "detail": detail[:300],
                 })
+
+    # UDP taraması (06_services/nmap_udp.txt) → açık UDP portlarını ekle
+    udp_raw = _read(d / "06_services" / "nmap_udp.txt")
+    if udp_raw:
+        udp_re = re.compile(r'^\s*(\d{1,5})/udp\s+(\S+)\s+(\S+)(?:\s+(.*))?$')
+        seen_udp = {(p["port"], p["proto"]) for p in ports}
+        for ln in udp_raw.splitlines():
+            m = udp_re.match(re.sub(r'\x1b\[[0-9;]*m', '', ln).rstrip())
+            if not m or "open" not in m.group(2).lower():
+                continue
+            key = (m.group(1), "udp")
+            if key in seen_udp:
+                continue
+            seen_udp.add(key)
+            ports.append({
+                "port": m.group(1), "proto": "udp", "state": m.group(2).lower(),
+                "service": (m.group(3) or "").strip(), "version": (m.group(4) or "").strip(),
+            })
+
     return {"ports": ports, "vulns": vulns, "raw": raw}
 
 
@@ -234,121 +349,6 @@ def _parse_url_categories(d: Path) -> dict:
     cats["_linkfinder"] = _lines(d / "04_urls" / "linkfinder.txt")
     cats["_priority"]   = _lines(d / "05_categorized" / "reflection_priority.txt")
     return cats
-
-def _parse_nuclei(d: Path) -> dict:
-    results = []
-    nd = d / "07_nuclei"
-    if not nd.exists():
-        nd = d / "06_nuclei"
-
-    if nd.exists():
-        json_files = list(nd.glob("*.json"))
-        for f in json_files:
-            for rec in _json_lines(f):
-                if not isinstance(rec, dict):
-                    continue
-                info_block     = rec.get("info", {}) or {}
-                classification = info_block.get("classification", {}) or {}
-                cve_ids = classification.get("cve-id", []) or []
-                if isinstance(cve_ids, str):
-                    cve_ids = [cve_ids]
-                cvss = classification.get("cvss-score") or classification.get("cvss_score") or ""
-                refs = info_block.get("reference") or []
-                if isinstance(refs, str):
-                    refs = [refs]
-                results.append({
-                    "severity":  (info_block.get("severity") or "info").lower(),
-                    "name":      info_block.get("name") or rec.get("template-id", ""),
-                    "template":  rec.get("template-id", ""),
-                    "host":      rec.get("host", ""),
-                    "url":       rec.get("matched-at", ""),
-                    "tags":      ", ".join((info_block.get("tags") or [])[:5]),
-                    "cve":       ", ".join(cve_ids[:3]),
-                    "cvss":      str(cvss) if cvss else "",
-                    "refs":      refs[:3],
-                    "raw":       "",
-                })
-
-    if not results and nd.exists():
-        for f in nd.glob("*.txt"):
-            for line in _lines(f):
-                sm  = re.search(r'\[(critical|high|medium|low|info)\]', line, re.I)
-                sev = sm.group(1).lower() if sm else "info"
-                um  = re.search(r'(https?://\S+)', line)
-                tm  = re.search(r'\[([a-z0-9\-]+:[a-z0-9\-]+)\]', line, re.I)
-                cve = re.search(r'(CVE-\d{4}-\d+)', line, re.I)
-                results.append({
-                    "severity": sev,
-                    "name":     (tm.group(1) if tm else line[:80]),
-                    "template": tm.group(1) if tm else "",
-                    "host":     "",
-                    "url":      um.group(1) if um else "",
-                    "tags":     "",
-                    "cve":      cve.group(1) if cve else "",
-                    "cvss":     "",
-                    "refs":     [],
-                    "raw":      line,
-                })
-
-    seen = set(); unique = []
-    for r in results:
-        k = r.get("url") or r.get("raw") or r.get("name")
-        if k not in seen:
-            seen.add(k); unique.append(r)
-
-    by_sev = {s: [] for s in ["critical", "high", "medium", "low", "info", "other"]}
-    for r in unique:
-        by_sev.get(r["severity"], by_sev["other"]).append(r)
-
-    return {"all": unique, "by_severity": by_sev}
-
-def _extract_url_from_dalfox_line(line: str) -> str:
-    m = re.search(r'(https?://\S+)', line)
-    if m:
-        url = m.group(1).rstrip('.,;)')
-        return url
-    return ""
-
-def _parse_xss(d: Path) -> dict:
-    xd = d / "06_xss"
-    if not xd.exists():
-        xd = d / "07_xss"
-    if not xd.exists():
-        return {"all": [], "pocs": [], "poc_urls": [], "r1": [], "r2": [], "r3": []}
-
-    all_lines = []
-    for fname in [
-        "dalfox_findings_tier1.txt","dalfox_findings_tier2.txt","dalfox_findings_tier3.txt",
-        "dalfox_all_findings.txt","dalfox_findings.txt","dalfox_all.txt",
-        "dalfox_findings_rerun.txt","dalfox_all_rerun.txt",
-    ]:
-        p = xd / fname
-        if p.exists():
-            all_lines.extend(_lines(p))
-
-    seen = set(); final = []
-    for l in all_lines:
-        if l not in seen:
-            seen.add(l); final.append(l)
-
-    pocs = [l for l in final if re.search(r'\[poc\]|\[vuln\]', l, re.I)]
-
-    poc_urls = []
-    seen_urls = set()
-    for l in pocs:
-        url = _extract_url_from_dalfox_line(l)
-        if url and url not in seen_urls:
-            seen_urls.add(url)
-            poc_urls.append({"raw": l, "url": url})
-
-    return {
-        "all":      final,
-        "pocs":     pocs,
-        "poc_urls": poc_urls,
-        "r1":       _lines(xd / "dalfox_r1.txt"),
-        "r2":       _lines(xd / "dalfox_r2.txt"),
-        "r3":       _lines(xd / "dalfox_r3.txt"),
-    }
 
 def _parse_summary_json(d: Path) -> dict:
     sf = d / "SUMMARY.json"
@@ -472,7 +472,7 @@ def _tabs(items: list, prefix: str) -> str:
 
 
 # ── Section builders ───────────────────────────────────────────────────────────
-def _section_overview(target, ts, oneattack, nmap, subs, alive, urls, nuclei, xss, summary, smry_json):
+def _section_overview(target, ts, oneattack, nmap, subs, alive, urls, summary, smry_json):
     port_n  = len(nmap.get("ports", []))
     svuln_n = len(nmap.get("vulns", []))
     sc_n    = len(subs["all"])
@@ -481,12 +481,6 @@ def _section_overview(target, ts, oneattack, nmap, subs, alive, urls, nuclei, xs
     par_n   = len(urls.get("params", []))
     sens_n  = len(urls.get("sensitive", []))
     refl_n  = len(urls.get("reflection", []))
-    nuc_n   = len(nuclei["all"])
-    xss_n   = len(xss["all"])
-    poc_n   = len(xss["pocs"])
-    by_sev  = nuclei["by_severity"]
-
-    nuc_important = sum(len(by_sev.get(s, [])) for s in ["critical","high","medium","low"])
 
     stats_html = "".join([
         _stat(port_n,  "Open Ports",   "blue",   "🔌"),
@@ -497,11 +491,6 @@ def _section_overview(target, ts, oneattack, nmap, subs, alive, urls, nuclei, xs
         _stat(par_n,   "Param URLs",   "orange", "⚙️"),
         _stat(refl_n,  "Reflection",   "yellow", "🪞"),
         _stat(sens_n,  "Sensitive",    "red",    "⚠️"),
-        _stat(nuc_important, "Nuclei Hits", "red", "🎯"),
-        _stat(len(by_sev.get("critical", [])) + len(by_sev.get("high", [])),
-              "Crit+High",    "red",    "🔴"),
-        _stat(xss_n,  "XSS Findings", "orange", "💉"),
-        _stat(poc_n,  "XSS PoCs",     "red",    "🔥"),
     ])
 
     probe = oneattack.get("probe", {})
@@ -529,8 +518,6 @@ def _section_overview(target, ts, oneattack, nmap, subs, alive, urls, nuclei, xs
         ("Alive",      bool(alive),                           "💻"),
         ("URLs",       bool(url_n),                           "🔗"),
         ("Categorise", bool(par_n or refl_n),                 "📂"),
-        ("XSS",        bool(xss_n),                           "💉"),
-        ("Nuclei",     bool(nuc_n),                           "🎯"),
     ]
     tl = '<div class="timeline">'
     for lbl, done, icon in stages:
@@ -540,24 +527,6 @@ def _section_overview(target, ts, oneattack, nmap, subs, alive, urls, nuclei, xs
                f'<div class="tl-lbl">{_e(lbl)}</div>'
                f'</div>')
     tl += "</div>"
-
-    sev_bar = '<div class="sev-bar">'
-    for sev, col in [("critical", "#f87171"), ("high", "#fb923c"),
-                     ("medium", "#facc15"), ("low", "#60a5fa"), ("info", "#6b7280")]:
-        c = len(by_sev.get(sev, []))
-        if c:
-            sev_bar += (f'<div style="flex:{c};background:{col};min-width:4px;'
-                        f'border-radius:2px" title="{_e(sev)}: {c}"></div>')
-    sev_bar += "</div>"
-    sev_leg = '<div class="sev-legend">'
-    for sev, col in [("Critical", "#f87171"), ("High", "#fb923c"),
-                     ("Medium", "#facc15"), ("Low", "#60a5fa"), ("Info", "#6b7280")]:
-        c = len(by_sev.get(sev.lower(), []))
-        sev_leg += (f'<span class="sev-item">'
-                    f'<span style="background:{col};width:8px;height:8px;border-radius:2px;'
-                    f'display:inline-block;margin-right:6px;flex-shrink:0"></span>'
-                    f'{_e(sev)}: <b style="color:var(--text)">{c}</b></span>')
-    sev_leg += "</div>"
 
     cat_data = {
         "params": par_n, "reflection": refl_n, "admin": len(urls.get("admin",[])),
@@ -623,23 +592,12 @@ def _section_overview(target, ts, oneattack, nmap, subs, alive, urls, nuclei, xs
       {tl}
     </div>
     <div class="panel">
-      <div class="panel-header"><span class="panel-icon">🎯</span><h3>Nuclei Severity Distribution</h3></div>
-      <div style="margin-top:4px">{sev_bar}</div>
-      {sev_leg}
-      <div class="mini-grid" style="margin-top:16px">
-        <div class="mini-num" style="--nc:#f87171">{len(by_sev.get("critical",[]))}<span>Critical</span></div>
-        <div class="mini-num" style="--nc:#fb923c">{len(by_sev.get("high",[]))}<span>High</span></div>
-        <div class="mini-num" style="--nc:#facc15">{len(by_sev.get("medium",[]))}<span>Medium</span></div>
-        <div class="mini-num" style="--nc:#60a5fa">{len(by_sev.get("low",[]))}<span>Low</span></div>
-      </div>
+      <div class="panel-header"><span class="panel-icon">📊</span><h3>URL Categories</h3></div>
+      <div style="margin-top:14px">{cat_bars if cat_bars else "<div style='color:var(--muted);font-size:13px'>No categorised URLs yet</div>"}</div>
     </div>
   </div>
 
   <div class="two-col" style="margin-top:14px">
-    <div class="panel">
-      <div class="panel-header"><span class="panel-icon">📊</span><h3>URL Categories</h3></div>
-      <div style="margin-top:14px">{cat_bars if cat_bars else "<div style='color:var(--muted);font-size:13px'>No categorised URLs yet</div>"}</div>
-    </div>
     <div>
       {waf_html}
       {"<div class='panel' style='margin-top:14px'><div class='panel-header'><span class='panel-icon'>⚡</span><h3>Adaptive Rate Events</h3></div>" + adapt_tl + "</div>" if adapt_events else ""}
@@ -680,6 +638,87 @@ def _section_network(nm):
             f'</div></div></div>{body}</div>')
 
 
+def _section_exploits(ss):
+    """searchsploit --nmap ile eşlenen olası Exploit-DB kayıtları."""
+    exploits = ss.get("exploits", [])
+    if not exploits:
+        return ""
+    rows = [[e.get("title", ""), e.get("path", "")] for e in exploits]
+    body = ('<div class="panel">'
+            '<div class="panel-header"><span class="panel-icon">🧨</span>'
+            f'<h3>Potential Exploits ({len(exploits)})</h3></div>'
+            '<p style="color:var(--muted);font-size:12px;margin:8px 0 12px;padding:8px 12px;'
+            'background:var(--surface2);border-radius:6px;border-left:3px solid var(--border)">'
+            'searchsploit servis versiyonlarını Exploit-DB ile eşledi — her eşleşme doğrulanmalıdır '
+            '(false-positive olabilir). Yol: <code>searchsploit -x &lt;path&gt;</code> ile incele, '
+            '<code>searchsploit -m &lt;path&gt;</code> ile kopyala.</p>'
+            f'{_vtable(["Exploit Title", "Path"], rows, "ssexploits")}</div>')
+    return (f'<div id="s-exploits" class="section"><div class="sec-hdr"><div class="sec-hdr-inner">'
+            f'<div><h2>Exploits</h2>'
+            f'<p class="sec-sub">Servis versiyonlarına eşlenen olası Exploit-DB kayıtları</p>'
+            f'</div></div></div>{body}</div>')
+
+
+def _section_cvss(cvss):
+    """CVE + CVSS v3.1 skorlu zafiyet tablosu (severity renklendirmeli)."""
+    findings = cvss.get("findings", [])
+    if not findings:
+        return ""
+    sev_col = {"critical": "#ef4444", "high": "#fb923c",
+               "medium": "#facc15", "low": "#60a5fa", "none": "#6b7280"}
+    by = cvss.get("by_severity", {})
+    badges = ""
+    for s in ["critical", "high", "medium", "low"]:
+        n = len(by.get(s, []))
+        if n:
+            badges += (f'<span style="background:{sev_col[s]};color:#0b0f14;padding:3px 10px;'
+                       f'border-radius:999px;font-size:11px;font-weight:700;margin:2px">'
+                       f'{s.upper()} {n}</span>')
+    trs = []
+    for f in findings:
+        col = sev_col.get(f["severity"], "#6b7280")
+        exp = ' <span style="color:#ef4444;font-weight:700">⚡EXPLOIT</span>' if f.get("exploit") else ""
+        cve_link = (f'<a href="{_e(f["url"])}" target="_blank" rel="noopener noreferrer" '
+                    f'style="color:#7dd3fc">{_e(f["cve"])}</a>')
+        trs.append(
+            f'<tr style="border-bottom:1px solid var(--border)">'
+            f'<td style="padding:6px 10px;color:{col};font-weight:700;white-space:nowrap">{f["cvss"]:.1f}</td>'
+            f'<td style="padding:6px 10px;color:{col};font-weight:600">{f["severity"].upper()}</td>'
+            f'<td style="padding:6px 10px">{cve_link}{exp}</td>'
+            f'<td style="padding:6px 10px;color:var(--muted);font-family:var(--mono)">{_e(f["port"])}</td>'
+            f'</tr>')
+    table = ('<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px">'
+             '<thead><tr>'
+             '<th style="text-align:left;padding:6px 10px;color:var(--muted)">CVSS</th>'
+             '<th style="text-align:left;padding:6px 10px;color:var(--muted)">Severity</th>'
+             '<th style="text-align:left;padding:6px 10px;color:var(--muted)">CVE</th>'
+             '<th style="text-align:left;padding:6px 10px;color:var(--muted)">Port</th>'
+             '</tr></thead><tbody>' + "".join(trs) + '</tbody></table></div>')
+    body = ('<div class="panel">'
+            f'<div style="margin:4px 0 14px">{badges}</div>'
+            '<p style="color:var(--muted);font-size:12px;margin-bottom:12px;padding:8px 12px;'
+            'background:var(--surface2);border-radius:6px;border-left:3px solid var(--border)">'
+            'nmap NSE (vulners) ile tespit edilen CVE\'ler ve CVSS v3.1 skorları. '
+            'Her bulgu manuel doğrulama gerektirir (false-positive olabilir).</p>'
+            f'{table}</div>')
+    return (f'<div id="s-cvss" class="section"><div class="sec-hdr"><div class="sec-hdr-inner">'
+            f'<div><h2>Vulnerabilities (CVSS v3.1)</h2>'
+            f'<p class="sec-sub">{len(findings)} CVE — CVSS v3.1 skorlu, önem derecesine göre sıralı</p>'
+            f'</div></div></div>{body}</div>')
+
+
+def _section_service_enum(modules):
+    """Servise özel enumeration modül çıktıları (nikto, enum4linux, snmpwalk…)."""
+    if not modules:
+        return ""
+    tab_items = [(m["id"], m["label"], _code_block(m["raw"])) for m in modules]
+    body = _tabs(tab_items, "svcenum")
+    return (f'<div id="s-svcenum" class="section"><div class="sec-hdr"><div class="sec-hdr-inner">'
+            f'<div><h2>Service Enum</h2>'
+            f'<p class="sec-sub">Açık servislere göre çalıştırılan araç çıktıları ({len(modules)} modül)</p>'
+            f'</div></div></div>{body}</div>')
+
+
 def _section_oneattack(oneattack):
     probe = oneattack.get("probe", {})
     probe_html = ""
@@ -700,6 +739,8 @@ def _section_oneattack(oneattack):
     items = [
         ("probe",   "HTTP Probe", probe_html or _empty("Probe data not available")),
         ("whois",   "WHOIS",     _code_block(oneattack["whois"])),
+        ("dnsmail", "DNS / E-posta", _code_block(oneattack.get("dns_email", ""))),
+        ("asn",     "ASN / BGP", _code_block(oneattack.get("asn", ""))),
         ("nmap",    "Nmap",      _code_block(oneattack["nmap"])),
         ("whatweb", "WhatWeb",   _code_block(oneattack["whatweb"])),
         ("waf",     "WAF",       _code_block(oneattack["wafw00f"])),
@@ -806,7 +847,7 @@ def _section_urls(urls):
 
 def _section_categorised(urls):
     cats = [
-        ("reflection", "🪞 Reflection", "red",    "XSS candidates — high-signal params"),
+        ("reflection", "🪞 Reflection", "red",    "Reflected params — high-signal"),
         ("params",     "⚙️ Params",     "orange", "All URLs with query strings"),
         ("sensitive",  "⚠️ Sensitive",  "red",    ".env · .git · backups · credentials"),
         ("admin",      "🔑 Admin",      "red",    "Admin/dashboard/management panels"),
@@ -833,220 +874,30 @@ def _section_params(urls):
     for u in urls.get("params", []):
         for k in parse_qs(urlparse(u).query):
             params_map.setdefault(k, []).append(u)
-    high_xss = {"q","query","search","s","keyword","input","text","name","value","data","content",
+    high_risk = {"q","query","search","s","keyword","input","text","name","value","data","content",
                  "msg","message","title","url","uri","redirect","return","ref","callback","cmd",
                  "exec","action","view","mode","page","id","file","path","token","key"}
     rows = sorted(
         [[k, str(len(v)),
-          "🔴 High"   if k.lower() in high_xss else
+          "🔴 High"   if k.lower() in high_risk else
           "🟡 Medium" if any(w in k.lower() for w in ["search","filter","cat","type","sort"]) else
           "⚪ Low",
           v[0][:100]]
          for k, v in params_map.items()],
         key=lambda r: -int(r[1])
     )
-    note = '<p style="color:var(--muted);font-size:12px;margin-bottom:16px;padding:8px 12px;background:var(--surface2);border-radius:6px;border-left:3px solid var(--border)">🔴 High = common XSS/injection target &nbsp;·&nbsp; 🟡 Medium = filter/search params &nbsp;·&nbsp; ⚪ Low = general params</p>'
+    note = '<p style="color:var(--muted);font-size:12px;margin-bottom:16px;padding:8px 12px;background:var(--surface2);border-radius:6px;border-left:3px solid var(--border)">🔴 High = common injection target &nbsp;·&nbsp; 🟡 Medium = filter/search params &nbsp;·&nbsp; ⚪ Low = general params</p>'
     return (f'<div id="s-params" class="section">'
             f'<div class="sec-hdr"><div class="sec-hdr-inner"><div>'
             f'<h2>Parameters</h2>'
             f'<p class="sec-sub">{len(params_map):,} unique params across {len(urls.get("params",[])):,} URLs</p>'
             f'</div></div></div>'
             f'{note}'
-            f'{_vtable(["Parameter", "Occurrences", "XSS Risk", "Example URL"], rows, "vt-params")}'
+            f'{_vtable(["Parameter", "Occurrences", "Injection Risk", "Example URL"], rows, "vt-params")}'
             f'</div>')
 
-def _section_nuclei(nuclei):
-    all_r  = nuclei["all"]
-    by_sev = nuclei["by_severity"]
-
-    important_sevs = ["critical", "high", "medium", "low"]
-    all_important  = [r for r in all_r if r.get("severity","info") in important_sevs]
-
-    def _rows(lst):
-        out = []
-        for r in lst:
-            cve_html = ""
-            if r.get("cve"):
-                for cve in r["cve"].split(","):
-                    cve = cve.strip()
-                    if cve:
-                        cve_html += (f'<a href="https://nvd.nist.gov/vuln/detail/{_e(cve)}" '
-                                     f'target="_blank" rel="noopener" '
-                                     f'style="color:#f87171;font-family:var(--mono);font-size:10px;margin-right:4px">'
-                                     f'{_e(cve)}</a>')
-            cvss = r.get("cvss", "")
-            cvss_badge = (f'<span style="color:#fb923c;font-family:var(--mono);font-size:10px">'
-                          f'CVSS {_e(cvss)}</span>') if cvss else ""
-            name_cell = _e(r.get("name","")[:80] or r.get("raw","")[:80])
-            if cve_html or cvss_badge:
-                name_cell += f'<br><small style="opacity:.7">{cve_html}{cvss_badge}</small>'
-            out.append([
-                r.get("severity","info").upper(),
-                name_cell,
-                _e(r.get("url","") or r.get("host","")),
-                _e(r.get("template","")[:60]),
-                _e(r.get("tags","")[:60]),
-            ])
-        return out
-
-    tab_items = []
-
-    all_label = f"All ({len(all_important)})" + (
-        f' <span style="color:var(--muted);font-size:10px">+{len(by_sev.get("info",[]))} info hidden</span>'
-        if by_sev.get("info") else ""
-    )
-    tab_items.append(("all", all_label, _vtable(
-        ["Severity", "Finding", "URL/Host", "Template", "Tags"],
-        _rows(all_important), "vt-nuc-all"
-    )))
-
-    for sev, col in [("critical","red"),("high","orange"),("medium","yellow"),("low","blue")]:
-        lst = by_sev.get(sev, [])
-        if not lst:
-            continue
-        tab_items.append((sev, f"{_badge(sev.upper(), col)} {len(lst)}",
-                          _vtable(["Finding","URL/Host","Template","Tags","CVE"],
-                                  [[_e(r.get("name","")[:80] or r.get("raw","")[:80]),
-                                    _e(r.get("url","") or r.get("host","")),
-                                    _e(r.get("template","")[:60]),
-                                    _e(r.get("tags","")[:60]),
-                                    _e(r.get("cve",""))]
-                                   for r in lst],
-                                  f"vt-nuc-{sev}")))
-
-    info_lst = by_sev.get("info", [])
-    info_section = ""
-    if info_lst:
-        info_table = _vtable(
-            ["Finding","URL/Host","Template","Tags"],
-            [[_e(r.get("name","")[:80] or r.get("raw","")[:80]),
-              _e(r.get("url","") or r.get("host","")),
-              _e(r.get("template","")[:60]),
-              _e(r.get("tags","")[:60])]
-             for r in info_lst],
-            "vt-nuc-info"
-        )
-        info_section = (
-            f'<details style="margin-top:20px">'
-            f'<summary style="cursor:pointer;padding:10px 14px;background:var(--surface2);'
-            f'border:1px solid var(--border);border-radius:8px;font-size:12px;'
-            f'color:var(--muted);user-select:none;list-style:none;display:flex;align-items:center;gap:8px">'
-            f'<span>▶</span> <span>INFO findings — {len(info_lst):,} items (usually noise)</span></summary>'
-            f'<div style="margin-top:8px">{info_table}</div>'
-            f'</details>'
-        )
-
-    n_crit = len(by_sev.get("critical", []))
-    n_high = len(by_sev.get("high", []))
-    alert  = (f'<div class="alert-box alert-red">🔴 {n_crit} Critical and {n_high} High findings — '
-              f'verify and report immediately!</div>' if n_crit or n_high else "")
-
-    body = _tabs(tab_items, "nuc") if tab_items else _empty("No significant findings")
-
-    return (f'<div id="s-nuclei" class="section">'
-            f'<div class="sec-hdr"><div class="sec-hdr-inner"><div>'
-            f'<h2>Nuclei Findings</h2>'
-            f'<p class="sec-sub">{len(all_important):,} significant findings'
-            f'{f" · {len(info_lst)} info (hidden)" if info_lst else ""}</p>'
-            f'</div></div></div>'
-            f'{alert}{body}{info_section}</div>')
-
-
-def _section_xss(xss):
-    all_x    = xss["all"]
-    pocs     = xss["pocs"]
-    poc_urls = xss.get("poc_urls", [])
-    total    = len(all_x)
-
-    alert = (f'<div class="alert-box alert-red">🔴 {total} XSS finding{"s" if total!=1 else ""} — '
-             f'{len(pocs)} confirmed PoC{"s" if len(pocs)!=1 else ""} — verify manually before reporting</div>'
-             if total
-             else '<div class="alert-box alert-blue">ℹ️ No XSS findings confirmed</div>')
-
-    poc_html = ""
-    if poc_urls:
-        rows_html = ""
-        for i, item in enumerate(poc_urls):
-            raw_line = item["raw"]
-            url      = item["url"]
-
-            prefix_m = re.match(r'^(\[.*?\]\s*)+', raw_line)
-            prefix   = prefix_m.group(0).strip() if prefix_m else ""
-
-            href = _safe_href(url)
-
-            if href:
-                url_cell = (
-                    f'<a href="{_e(href)}" target="_blank" rel="noopener" class="poc-link">'
-                    f'{_e(url)}</a>'
-                )
-            else:
-                url_cell = (
-                    f'<code class="poc-link" style="cursor:text;color:#f87171" '
-                    f'title="javascript:/data: — cannot be opened as link, select to copy">'
-                    f'{_e(url)}</code>'
-                    f'<span style="font-size:10px;color:var(--muted);margin-left:6px">[copy manually]</span>'
-                )
-
-            rows_html += f'''<tr class="poc-tr">
-  <td style="width:28px;text-align:center;color:#f87171;font-size:14px">🔥</td>
-  <td>
-    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-      {url_cell}
-      <button class="btn-sm" style="padding:3px 10px;font-size:10px;flex-shrink:0"
-        onclick="navigator.clipboard.writeText(this.dataset.url).then(function(){{toast('URL copied!')}});"
-        data-url="{_e(url)}">Copy</button>
-    </div>
-    {f'<div class="poc-prefix">{_e(prefix)}</div>' if prefix else ""}
-  </td>
-</tr>'''
-
-        poc_html = f'''<div style="margin-bottom:12px">
-  <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px;flex-wrap:wrap">
-    <span style="color:#f87171;font-weight:700;font-size:13px">🔥 {len(poc_urls)} confirmed PoC URLs</span>
-    <button class="btn-sm" onclick="copyAllPocUrls()">Copy all URLs</button>
-    <button class="btn-sm" onclick="exportPocUrls()">Export .txt</button>
-  </div>
-  <div class="tbl-scroll poc-table-wrap">
-    <table style="width:100%">
-      <thead><tr>
-        <th style="width:28px"></th>
-        <th>PoC URL — click to open in new tab</th>
-      </tr></thead>
-      <tbody>{rows_html}</tbody>
-    </table>
-  </div>
-</div>
-<script>
-var _POC_URLS = {_safe_json([item["url"] for item in poc_urls])};
-function copyAllPocUrls() {{
-  navigator.clipboard.writeText(_POC_URLS.join("\\n"))
-    .then(function(){{ toast("Copied " + _POC_URLS.length + " PoC URLs"); }});
-}}
-function exportPocUrls() {{
-  var a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([_POC_URLS.join("\\n")], {{type:"text/plain"}}));
-  a.download = "xss_poc_urls.txt"; a.click(); URL.revokeObjectURL(a.href);
-}}
-</script>'''
-
-    raw_tab = _vscroll(all_x, "vs-xss-all")
-
-    tab_items = [
-        ("pocs", f"🔥 PoCs ({len(poc_urls)} URLs)",  poc_html if poc_html else _empty("No PoC lines detected")),
-        ("raw",  f"Raw Output ({total})",             raw_tab),
-    ]
-    body = _tabs(tab_items, "xss")
-    return (f'<div id="s-xss" class="section">'
-            f'<div class="sec-hdr"><div class="sec-hdr-inner"><div>'
-            f'<h2>XSS Testing (Dalfox)</h2>'
-            f'<p class="sec-sub">{total} findings · {len(poc_urls)} confirmed PoC URLs</p>'
-            f'</div></div></div>'
-            f'{alert}{body}</div>')
-
-
 # ── Threat Map ─────────────────────────────────────────────────────────────────
-def _section_threatmap(target: str, subs: dict, alive: list, nuclei: dict, xss: dict) -> str:
+def _section_threatmap(target: str, subs: dict, alive: list) -> str:
     all_subs  = subs.get("all", [])
     alive_set = set()
     for h in alive:
@@ -1057,25 +908,7 @@ def _section_threatmap(target: str, subs: dict, alive: list, nuclei: dict, xss: 
             pass
 
     vuln_map: dict = {}
-    for r in nuclei.get("all", []):
-        h = r.get("host") or ""
-        try:
-            h = urlparse(h).hostname or h
-        except:
-            pass
-        if h:
-            vuln_map.setdefault(h, {"severity": "info", "count": 0})
-            vuln_map[h]["count"] += 1
-            sev_order = {"critical":5,"high":4,"medium":3,"low":2,"info":1}
-            if sev_order.get(r.get("severity","info"),1) > sev_order.get(vuln_map[h]["severity"],1):
-                vuln_map[h]["severity"] = r.get("severity","info")
-
     xss_set: set = set()
-    for u in xss.get("all",[]):
-        try:
-            xss_set.add(urlparse(u).hostname or "")
-        except:
-            pass
 
     MAX_DIRECT = 300
     nodes = [{"id": target, "type": "root", "label": target,
@@ -1170,9 +1003,6 @@ def _section_threatmap(target: str, subs: dict, alive: list, nuclei: dict, xss: 
     <span class="tm-leg-item"><span class="tm-dot" style="background:#374151"></span>Collapsed</span>
     <span class="tm-leg-item"><span class="tm-dot" style="background:#22c55e"></span>Alive</span>
     <span class="tm-leg-item"><span class="tm-dot" style="background:#475569"></span>Dead</span>
-    <span class="tm-leg-item"><span class="tm-dot" style="background:#ef4444"></span>Crit/High</span>
-    <span class="tm-leg-item"><span class="tm-dot" style="background:#f97316"></span>Medium</span>
-    <span class="tm-leg-item"><span class="tm-dot" style="background:#ef4444;border:2px solid #fff3"></span>XSS</span>
   </div>
   <div class="tm-toolbar">
     <button class="btn-sm" onclick="tmResetZoom()">⊙ Reset</button>
@@ -2245,8 +2075,9 @@ def build_report(scan_dir, target: str, summary: dict = None) -> Path:
     subs     = _parse_subdomains(scan_dir)
     alive    = _parse_alive(scan_dir)
     urls     = _parse_url_categories(scan_dir)
-    nuclei   = _parse_nuclei(scan_dir)
-    xss      = _parse_xss(scan_dir)
+    exploits = _parse_searchsploit(scan_dir)
+    cvss     = _parse_cvss(scan_dir)
+    svcenum  = _parse_service_enum(scan_dir)
     smry_json= _parse_summary_json(scan_dir)
     smry     = summary or {}
 
@@ -2271,6 +2102,9 @@ def build_report(scan_dir, target: str, summary: dict = None) -> Path:
 <div class="nav-grp"><div class="nav-lbl">Attack</div>
   {_nav("🔍","Attack","oneattack")}
   {_nav("🔌","Network Services","network", len(nmap["ports"])) if (nmap["ports"] or nmap["vulns"]) else ""}
+  {_nav("📊","CVSS Vulns","cvss", len(cvss["findings"])) if cvss["findings"] else ""}
+  {_nav("🧨","Exploits","exploits", len(exploits["exploits"])) if exploits["exploits"] else ""}
+  {_nav("🔎","Service Enum","svcenum", len(svcenum)) if svcenum else ""}
   {_nav("🌐","Subdomains","subdomains", len(subs["all"]))}
   {_nav("💻","Alive Hosts","alive", len(alive))}
 </div>
@@ -2279,10 +2113,6 @@ def build_report(scan_dir, target: str, summary: dict = None) -> Path:
   {_nav("⚙️","Parameters","params")}
   {_nav("📂","Categorised","categorised")}
 </div>
-<div class="nav-grp"><div class="nav-lbl">Vulnerabilities</div>
-  {_nav("💉","XSS / Dalfox","xss", len(xss["all"]))}
-  {_nav("🎯","Nuclei","nuclei", len(nuclei["all"]))}
-</div>
 <hr class="nav-hr">
 <div class="sb-hint">
   <kbd>/</kbd> to search &nbsp;·&nbsp; Virtual scroll<br>
@@ -2290,17 +2120,18 @@ def build_report(scan_dir, target: str, summary: dict = None) -> Path:
 </div>'''
 
     sections = "".join([
-        _section_overview(target, ts, oneattack, nmap, subs, alive, urls, nuclei, xss, smry, smry_json),
-        _section_threatmap(target, subs, alive, nuclei, xss),
+        _section_overview(target, ts, oneattack, nmap, subs, alive, urls, smry, smry_json),
+        _section_threatmap(target, subs, alive),
         _section_oneattack(oneattack),
         _section_network(nmap),
+        _section_cvss(cvss),
+        _section_exploits(exploits),
+        _section_service_enum(svcenum),
         _section_subdomains(subs),
         _section_alive(alive),
         _section_urls(urls),
         _section_params(urls),
         _section_categorised(urls),
-        _section_xss(xss),
-        _section_nuclei(nuclei),
     ])
 
     page = f"""<!DOCTYPE html>
@@ -2346,8 +2177,9 @@ def build_markdown_report(scan_dir, target: str, summary: dict = None) -> Path:
     subs   = _parse_subdomains(scan_dir)
     alive  = _parse_alive(scan_dir)
     urls   = _parse_url_categories(scan_dir)
-    nuclei = _parse_nuclei(scan_dir)
-    xss    = _parse_xss(scan_dir)
+    exploits = _parse_searchsploit(scan_dir)
+    cvss     = _parse_cvss(scan_dir)
+    svcenum  = _parse_service_enum(scan_dir)
 
     L = []
     L.append(f"# OneAttack Raporu — {target}")
@@ -2358,7 +2190,6 @@ def build_markdown_report(scan_dir, target: str, summary: dict = None) -> Path:
     L.append("")
 
     # Özet
-    sev = nuclei["by_severity"]
     L.append("## Özet")
     L.append("")
     L.append("| Metrik | Değer |")
@@ -2369,10 +2200,11 @@ def build_markdown_report(scan_dir, target: str, summary: dict = None) -> Path:
     L.append(f"| Canlı host | {len(alive):,} |")
     L.append(f"| Toplam URL | {len(urls.get('_all', [])):,} |")
     L.append(f"| Parametreli URL | {len(urls.get('params', [])):,} |")
-    L.append(f"| XSS bulgu | {len(xss['all']):,} |")
-    L.append(f"| Nuclei bulgu | {len(nuclei['all']):,} "
-             f"(C:{len(sev['critical'])} H:{len(sev['high'])} M:{len(sev['medium'])} "
-             f"L:{len(sev['low'])} I:{len(sev['info'])}) |")
+    L.append(f"| Olası exploit (searchsploit) | {len(exploits['exploits']):,} |")
+    _cbs = cvss.get("by_severity", {})
+    L.append(f"| CVE (CVSS v3.1) | {len(cvss['findings']):,} "
+             f"(C:{len(_cbs.get('critical',[]))} H:{len(_cbs.get('high',[]))} "
+             f"M:{len(_cbs.get('medium',[]))} L:{len(_cbs.get('low',[]))}) |")
     L.append("")
 
     # Network servisleri (nmap) — web olmayan IP hedefleri için birincil bulgu
@@ -2397,37 +2229,38 @@ def build_markdown_report(scan_dir, target: str, summary: dict = None) -> Path:
         L.append("_Açık port bulunamadı (nmap çalışmadı ya da tüm portlar kapalı)._")
     L.append("")
 
-    # Nuclei bulguları
-    L.append("## Nuclei Bulguları")
-    L.append("")
-    if nuclei["all"]:
-        L.append("| Severity | İsim | Host / URL | CVE | Template |")
+    # CVE / CVSS v3.1 zafiyetleri (nmap vulners)
+    if cvss["findings"]:
+        L.append("## Zafiyetler (CVSS v3.1)")
+        L.append("")
+        L.append("| CVSS | Severity | CVE | Port | Exploit |")
         L.append("|---|---|---|---|---|")
-        order = ["critical", "high", "medium", "low", "info", "other"]
-        for s in order:
-            for r in sev.get(s, []):
-                loc = r.get("url") or r.get("host") or ""
-                L.append(f"| {_md_cell(s.upper())} | {_md_cell(r.get('name'))} | "
-                         f"{_md_cell(loc)} | {_md_cell(r.get('cve'))} | {_md_cell(r.get('template'))} |")
-    else:
-        L.append("_Bulgu yok._")
-    L.append("")
+        for f in cvss["findings"]:
+            L.append(f"| {f['cvss']:.1f} | {f['severity'].upper()} | {_md_cell(f['cve'])} | "
+                     f"{_md_cell(f['port'])} | {'EVET' if f.get('exploit') else '-'} |")
+        L.append("")
 
-    # XSS bulguları
-    L.append("## XSS Bulguları (Dalfox)")
-    L.append("")
-    if xss.get("poc_urls"):
-        L.append("| # | PoC URL |")
+    # Olası exploitler (searchsploit)
+    if exploits["exploits"]:
+        L.append("## Olası Exploitler (searchsploit)")
+        L.append("")
+        L.append("_Her eşleşme doğrulanmalıdır — false-positive olabilir._")
+        L.append("")
+        L.append("| Exploit Title | Path |")
         L.append("|---|---|")
-        for i, item in enumerate(xss["poc_urls"], 1):
-            L.append(f"| {i} | {_md_cell(item.get('url'))} |")
-    elif xss["all"]:
-        L.append("```")
-        L.extend(xss["all"][:200])
-        L.append("```")
-    else:
-        L.append("_Bulgu yok._")
-    L.append("")
+        for e in exploits["exploits"]:
+            L.append(f"| {_md_cell(e.get('title'))} | {_md_cell(e.get('path'))} |")
+        L.append("")
+
+    # Servise özel enumeration modülleri
+    if svcenum:
+        L.append("## Servis Enumeration Modülleri")
+        L.append("")
+        L.append(f"{len(svcenum)} modül çalıştı — ham çıktılar `06_services/` altında:")
+        L.append("")
+        for m in svcenum:
+            L.append(f"- **{m['label']}** → `{m['file']}`")
+        L.append("")
 
     # Canlı hostlar
     L.append("## Canlı Hostlar")
@@ -2478,8 +2311,8 @@ def build_xml_report(scan_dir, target: str, summary: dict = None) -> Path:
     subs   = _parse_subdomains(scan_dir)
     alive  = _parse_alive(scan_dir)
     urls   = _parse_url_categories(scan_dir)
-    nuclei = _parse_nuclei(scan_dir)
-    xss    = _parse_xss(scan_dir)
+    exploits = _parse_searchsploit(scan_dir)
+    cvss     = _parse_cvss(scan_dir)
 
     def _clean(s):
         # XML 1.0 geçersiz kontrol karakterlerini temizle
@@ -2487,16 +2320,13 @@ def build_xml_report(scan_dir, target: str, summary: dict = None) -> Path:
 
     root = ET.Element("oneattack", attrib={"target": _clean(target), "generated": ts})
 
-    sev = nuclei["by_severity"]
     summ = ET.SubElement(root, "summary")
     for k, v in [
         ("open_ports", len(nmap["ports"])), ("service_vulns", len(nmap["vulns"])),
         ("subdomains", len(subs["all"])), ("alive_hosts", len(alive)),
         ("urls", len(urls.get("_all", []))), ("params", len(urls.get("params", []))),
-        ("xss_findings", len(xss["all"])), ("nuclei_findings", len(nuclei["all"])),
-        ("nuclei_critical", len(sev["critical"])), ("nuclei_high", len(sev["high"])),
-        ("nuclei_medium", len(sev["medium"])), ("nuclei_low", len(sev["low"])),
-        ("nuclei_info", len(sev["info"])),
+        ("potential_exploits", len(exploits["exploits"])),
+        ("cvss_findings", len(cvss["findings"])),
     ]:
         ET.SubElement(summ, k).text = str(v)
 
@@ -2512,23 +2342,21 @@ def build_xml_report(scan_dir, target: str, summary: dict = None) -> Path:
         for tag in ("port", "cve", "detail"):
             ET.SubElement(e, tag).text = _clean(v.get(tag, ""))
 
-    # Nuclei
-    n_el = ET.SubElement(root, "nuclei_findings", attrib={"count": str(len(nuclei["all"]))})
-    for r in nuclei["all"]:
-        f = ET.SubElement(n_el, "finding", attrib={"severity": _clean(r.get("severity", ""))})
-        for tag in ("name", "template", "host", "url", "cve", "cvss", "tags"):
-            ET.SubElement(f, tag).text = _clean(r.get(tag, ""))
+    # CVE / CVSS v3.1 findings
+    cv_el = ET.SubElement(root, "cvss_findings", attrib={"count": str(len(cvss["findings"]))})
+    for f in cvss["findings"]:
+        e = ET.SubElement(cv_el, "finding", attrib={"severity": _clean(f["severity"]),
+                                                    "cvss": str(f["cvss"])})
+        ET.SubElement(e, "cve").text     = _clean(f["cve"])
+        ET.SubElement(e, "port").text    = _clean(f["port"])
+        ET.SubElement(e, "exploit").text = "true" if f.get("exploit") else "false"
 
-    # XSS
-    x_el = ET.SubElement(root, "xss_findings", attrib={"count": str(len(xss["all"]))})
-    if xss.get("poc_urls"):
-        for item in xss["poc_urls"]:
-            e = ET.SubElement(x_el, "finding", attrib={"type": "poc"})
-            ET.SubElement(e, "url").text = _clean(item.get("url", ""))
-            ET.SubElement(e, "raw").text = _clean(item.get("raw", ""))
-    else:
-        for line in xss["all"]:
-            ET.SubElement(x_el, "finding").text = _clean(line)
+    # Potential exploits (searchsploit)
+    ex_el = ET.SubElement(root, "potential_exploits", attrib={"count": str(len(exploits["exploits"]))})
+    for e in exploits["exploits"]:
+        f = ET.SubElement(ex_el, "exploit")
+        ET.SubElement(f, "title").text = _clean(e.get("title", ""))
+        ET.SubElement(f, "path").text  = _clean(e.get("path", ""))
 
     # Alive hosts
     a_el = ET.SubElement(root, "alive_hosts", attrib={"count": str(len(alive))})
