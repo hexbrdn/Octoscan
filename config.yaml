@@ -31,6 +31,11 @@ tools:
   ffuf_threads: 40
   wordlist: "/usr/share/seclists/Discovery/Web-Content/raft-medium-directories.txt"
   fallback_wordlist: "/usr/share/seclists/Discovery/Web-Content/common.txt"
+  # Aktif DNS brute-force + parametre fuzzing için ek kelime listeleri / kaynaklar
+  dns_wordlist: "/usr/share/seclists/Discovery/DNS/subdomains-top1million-5000.txt"
+  resolvers: "/usr/share/seclists/Miscellaneous/dns-resolvers.txt"
+  param_wordlist: "/usr/share/seclists/Discovery/Web-Content/burp-parameter-names.txt"
+  nuclei_severity: "low,medium,high,critical"   # nuclei -severity filtresi
 
 # ╔══════════════════════════════════════════════════════════════╗
 # ║  ⏱  Performans / Uzun süren taramalar (opsiyonel açık-kapa)     ║
@@ -61,6 +66,14 @@ performance:
   # URL keşfi (katana) tarama derinliği
   deep_crawl:            true     # false → sığ tarama (derinlik 2)
   crawl_depth:           5
+  # ── Yeni yetenekler (opsiyonel; araç kurulu değilse otomatik atlanır) ────────
+  active_dns_brute:      true     # stage2: puredns/massdns ile DNS brute-force
+  dns_permutation:       true     # stage2: alterx/dnsgen ile permütasyon + çözümleme
+  cloud_recon:           true     # stage1: cloud_enum ile S3/Azure/GCP varlık keşfi
+  feed_portscan_to_httpx: true    # stage3: stage1 nmap'te bulunan web portlarını httpx'e besle
+  nuclei:                true     # stage7: template tabanlı zafiyet taraması
+  ffuf:                  true     # stage7: parametre/dizin fuzzing
+  secret_scan:           true     # stage7: trufflehog ile sızmış anahtar/secret taraması
 
 output:
   format: ["json", "html", "markdown", "xml"]
