@@ -1,0 +1,102 @@
+# ╔══════════════════════════════════════════════════════════════╗
+# ║  OneAttack PRO — Yapılandırma                                   ║
+# ║  NOT: Buradaki anahtarlar koddaki anahtarlarla BİREBİR aynıdır.║
+# ║  Değiştirdiğiniz her değer gerçekten etkili olur.              ║
+# ╚══════════════════════════════════════════════════════════════╝
+
+settings:
+  threads: 40                    # httpx / genel eşzamanlılık
+  rate_limit: 500                # taban paket hızı (naabu/masscan ×10-20 ölçeklenir)
+  timeout: 20                    # HTTP istek zaman aşımı (sn)
+  nmap_timing: "T4"              # nmap -T hız şablonu (T0-T5)
+  udp_top_ports: 50             # UDP taramasında taranacak top port
+  max_live_hosts: 256           # CIDR host-discovery sonrası azami canlı host
+  full_port_scan: true          # true: 1-65535, false: top-1000 (hızlı)
+  use_curl_cffi: true           # Cloudflare dostu tarayıcı taklidi
+  curl_cffi_impersonate: "chrome120"
+  proxy: ""                     # örn: http://127.0.0.1:8080 (Burp)
+  user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+  nuclei_severity: "info,low,medium,high,critical"
+  nuclei_rate_limit: 150
+  web_top_ports: [80, 443, 8080, 8443, 8000, 8888, 9000, 9090, 3000, 5000, 7001]
+
+scope:
+  # Bu IP/CIDR'ler ASLA taranmaz (kapsam dışı koruması)
+  out_of_scope_ips: []          # örn: ["203.0.113.5", "198.51.100.0/29"]
+  # Port taramalarından hariç tutulacak portlar
+  exclude_ports: []             # örn: [3389, 445]
+  exclude_subdomains: []
+  max_subdomains: 5000
+  max_urls: 50000
+
+tools:
+  # Wordlist yolları (Kali'de seclists ile gelir). Yoksa ilgili adım atlanır.
+  wordlist_dirs:  "/usr/share/seclists/Discovery/Web-Content/raft-medium-directories.txt"
+  wordlist_files: "/usr/share/seclists/Discovery/Web-Content/raft-medium-files.txt"
+  wordlist_dns:   "/usr/share/seclists/Discovery/DNS/subdomains-top1million-5000.txt"
+  wordlist_api:   "/usr/share/seclists/Discovery/Web-Content/api/api-endpoints.txt"
+  nmap_tcp_flags: "-sV -sC -O"  # -O (OS tespiti) root değilse otomatik düşürülür
+  resolvers: ""
+
+# API anahtarları — opsiyonel; recon'u zenginleştirir (subdomain/istihbarat)
+providers:
+  shodan: ""
+  censys_id: ""
+  censys_secret: ""
+  virustotal: ""
+  github: ""
+  chaos: ""
+  securitytrails: ""
+
+# İç Ağ / AD pentesti (type: internal) için — kimlik/domain verilirse derin enum
+internal:
+  domain: ""                    # örn: corp.local  (LDAP/Kerberos/BloodHound için)
+  username: ""                  # AD kullanıcı (kimlikli enum için; boşsa anonim)
+  password: ""                  # AD parola
+  userlist: ""                  # kerbrute kullanıcı enum wordlist yolu
+  responder_seconds: 45         # responder -A pasif dinleme süresi (zehirleme YOK)
+
+# Segmentasyon testi (type: segment) için
+segmentation:
+  segments: []                  # test edilecek ek segmentler: ["10.0.0.0/24", ...]
+  source: "tarama noktası"      # kaynak segment/konum etiketi (rapor matrisi için)
+  # Beklenen politika: {segment: "denied" | "allowed"}. "denied" segmentte açık port
+  # bulunursa İHLAL; belirtilmezse sonuç "belirsiz" raporlanır (ACL/firewall farkları).
+  expected: {}                  # örn: {"10.0.50.0/24": "denied", "10.0.1.0/24": "allowed"}
+
+# Web/API kimlikli tarama + yetki karşılaştırması (IDOR/BOLA/BFLA) için test hesapları.
+# En az 2 hesap verilirse yetki karşılaştırması çalışır. Sırlar log/rapora maskelenir.
+auth:
+  accounts: []
+  # Örnek (form tabanlı giriş):
+  #   - name: user1
+  #     role: user
+  #     type: form              # form | json | bearer | basic | header | cookie
+  #     login_url: "https://app.example.com/login"
+  #     username: "user1@example.com"
+  #     password: "***"
+  #     username_field: "email"
+  #     password_field: "password"
+  #     success_indicator: "Logout"   # yanıt gövdesinde bu varsa giriş başarılı
+  #   - name: user2
+  #     role: user
+  #     type: bearer
+  #     token: "eyJ..."
+  #   - name: admin1
+  #     role: admin
+  #     type: json
+  #     login_url: "https://app.example.com/api/login"
+  #     username: "admin@example.com"
+  #     password: "***"
+
+output:
+  directory: "output_pro"
+  # pdf: weasyprint veya wkhtmltopdf kuruluysa üretilir, yoksa zarifçe atlanır
+  formats: ["html", "markdown", "json", "pdf"]
+
+# Tarama bitişinde bildirim (opsiyonel)
+notifications:
+  slack_webhook: ""
+  discord_webhook: ""
+  telegram_bot_token: ""
+  telegram_chat_id: ""

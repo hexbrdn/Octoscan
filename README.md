@@ -1,170 +1,239 @@
-```
- ___             _   _   _   _             _
-/ _ \ _ __   ___| | | | | |_| |_ __ _  ___| | __
-| | | | '_ \ / _ \ | | | | __| __/ _` |/ __| |/ /
-| |_| | | | |  __/ |_| | | |_| || (_| | (__|   <
- \___/|_| |_|\___|\___/  \__|\__\__,_|\___|_|\_\
-```
+# Octoscan
 
-# OneAttack
+**Metodoloji odaklı, bulgu-güdümlü otomatik sızma testi orkestratörü.** Çalışınca
+sana **"ne tür pentest?"** diye sorar, seçtiğin türün **yol haritasını** çıkarır ve
+adımları seçtiğin **çalışma modunda** (otomatik / manuel / hibrit) Kali araçlarıyla
+yürütür. Sonunda **risk puanlı HTML + Markdown + JSON** rapor üretir.
 
-**OneAttack**, bug bounty ve yetkili sızma testleri için tasarlanmış, tek komutla çalışan otomatik recon framework'üdür. Subdomain keşfinden URL toplama ve kategorizasyonuna kadar tüm süreci aşamalı (staged) bir pipeline halinde yürütür ve JSON/HTML/Markdown/XML formatında rapor üretir.
+"**Güvenli tespit**" modunda çalışır: zafiyetleri bulur ve doğrular; **sömürü,
+flood ve credential-harvest yapmaz.**
 
-> ⚠️ **Yasal Uyarı:** Bu araç yalnızca **açık yazılı izniniz olan** sistemlerde ve yetkili bug bounty programlarında kullanılmalıdır. İzinsiz tarama yapmak birçok ülkede suçtur. Sorumluluk tamamen kullanıcıya aittir.
+> ⚠️ **Yasal:** Yalnızca **açık yazılı izniniz** olan sistemlerde kullanın.
+> İzinsiz tarama birçok ülkede suçtur. Tüm sorumluluk kullanıcıya aittir.
 
 ---
 
-## Özellikler
- 
-- 🌐 **Subdomain enumeration** — subfinder, amass, assetfinder, sublist3r, dnsx
-- ✅ **Host doğrulama** — httpx ile canlı host tespiti
-- 🕸️ **URL keşfi** — katana, gau, waybackurls, hakrawler
-- 🧩 **URL kategorizasyonu** — parametre / JS / ilginç uç noktaların ayrıştırılması
-- 🛰️ **Host discovery (dış ağ)** — CIDR verildiğinde nmap -sn ping sweep ile canlı IP tespiti, her biri ayrı taranır
-- 🔌 **Port keşfi** — naabu ile tam TCP port taraması + nmap ile UDP top-ports (SNMP/DNS/NTP/IKE)
-- 📊 **CVSS v3.1 zafiyet raporu (KATANA Faz 5)** — nmap NSE vulners ile CVE + CVSS skorlar, önem derecesi sıralanmış
-- 🔬 **Derin servis taraması** — nmap -sV -sC -O + NSE vulners (CVSS v3.1), DNS/e-posta recon (SPF/DMARC), ASN/BGP
-- 🔎 **Servise özel enumeration (14 modül)** — web (nikto/gobuster), SMB (enum4linux-ng/smbmap), SNMP (snmpwalk/onesixtyone), SSH (ssh-audit), FTP (anon), NFS (showmount), TLS (sslscan), IPSec/IKE (ike-scan), screenshot (gowitness)
-- 🧨 **Exploit eşleme** — searchsploit Exploit-DB
-- 🛡️ **Scope enforcement & dry-run** — out-of-scope IP/port + komut önizlemesi
-- ☁️ **Cloudflare dostu HTTP** — `curl_cffi` ile tarayıcı taklidi (browser impersonation)
-- 📊 **Raporlama** — JSON, HTML, Markdown ve XML çıktı ([report_builder.py](report_builder.py))
-- 🔔 **Bildirimler** — Slack / Discord / Telegram webhook desteği
+## Çalışma akışı
 
-## Gereksinimler
+```
+1) Menü:  "Ne tür pentest yapmak istiyorsun?"   (8 seçenek)
+2) Hedef: domain / IP / CIDR
+3) Mod:   Hibrit / Manuel / Otomatik
+4) Yol haritası gösterilir → onayla
+5) Çalışır → HTML + MD + JSON rapor
+```
 
-- **İşletim sistemi:** Kali Linux 2023+, Debian 12+ veya Ubuntu 22+ (kurulum scripti Linux içindir)
-- **Python:** 3.9+
-- **Go:** 1.19+ (harici araçlar için, kurulum scripti otomatik kurar)
-- Root yetkisi (kurulum için)
+## Pentest türleri (menü)
 
-## Kurulum
+| # | Tür (`--type`) | Ne yapar | Ana araçlar |
+|---|---|---|---|
+| 1 | **Dış Ağ** `external` | port/servis/CVE + servise özel kontroller | naabu, masscan, nmap+NSE, searchsploit |
+| 2 | **İç Ağ / AD** `internal` | ağ keşfi + AD enum + LLMNR analizi | netexec/crackmapexec, enum4linux-ng, responder (-A), kerbrute, ldapdomaindump, bloodhound-python |
+| 3 | **Web Uygulama** `web` | nuclei, içerik keşfi, header/CORS, exposed (soft-404 ayrımlı), JS secret, takeover, **ZAP baseline**, **arjun**, **kimlikli+IDOR/BOLA**, opt-in dalfox/sqlmap | httpx, nuclei, feroxbuster, katana, wpscan, subzy, gowitness, zaproxy, arjun, (dalfox/sqlmap) |
+| 4 | **API** `api` | Swagger/OpenAPI, GraphQL introspection, JWT, **Schemathesis**, **kimlikli+BOLA/BFLA** | httpx, nuclei, ffuf, schemathesis |
+| 5 | **Segmentasyon** `segment` | segment/VLAN izolasyon (erişilebilirlik matrisi) | nmap |
+| 6 | **Sosyal Müh. / OSINT** `osint` | e-posta/isim toplama, typosquat, spoofability | theHarvester, dnstwist, dig |
+| 7 | **DoS/DDoS Dayanıklılık** `dos` | amplifikasyon + rate-limit + WAF/CDN **kontrolü** | nmap NSE, wafw00f |
+| 8 | **Tam Kapsamlı** `full` | Dış Ağ + Web + API | hepsi |
 
-Otomatik kurulum scripti gerekli sistem paketlerini, Python bağımlılıklarını ve Go tabanlı araçları (subfinder, httpx, katana, dnsx, ffuf, gau vb.) kurar:
+### Red team sınırları (yetkili pentest etiği)
+- **DoS/DDoS** = gerçek flood/saldırı **yok**; sadece DoS'a açık yapılandırma kontrolü.
+- **Sosyal Müh.** = kimlik-çalan phishing kiti **üretilmez**; sadece OSINT + spoofability.
+  Yetkili kampanya için GoPhish (açık kaynak) önerilir.
+- Tüm türlerde sömürü/brute-force yok (güvenli tespit).
+
+## Çalışma modları (`--mode`)
+
+| Mod | Davranış |
+|---|---|
+| **hybrid** (varsayılan) | Pasif adımlar otomatik; agresif/gürültülü adımlar onay sorar |
+| **manual** | Her adımdan önce "çalıştırayım mı?" diye sorar — tam kontrol |
+| **auto** | Hiç sormadan tüm adımları çalıştırır — hızlı, gürültülü |
+
+## Risk profilleri (`--profile`) — PRD P0
+
+Profil, bir adımın **risk tavanını** belirler (mod ise onay davranışı).
+
+| Profil | Davranış |
+|---|---|
+| **safe-active** (varsayılan) | Kontrollü, düşük etkili istekler |
+| **passive** | Hedefe **aktif istek yok** — yalnız pasif kaynaklar (agresif adımlar atlanır) |
+| **authenticated** | Sağlanan test hesaplarıyla kimlikli testler (`auth.accounts`) |
+| **intrusive-opt-in** | Üretim etkisi olası (dalfox/sqlmap) — **ayrı açık izin** gerektirir |
+
+## Kimlikli tarama & yetki testi (IDOR/BOLA/BFLA) — PRD P1
+
+`pro_config.yaml → auth.accounts` altında **en az 2 test hesabı** tanımlarsanız,
+Web ve API fazları iki hesabı (+anonim) karşılaştırarak **yatay yetki ihlali (IDOR/BOLA)**,
+**kimlik doğrulama eksikliği** ve **fonksiyon-seviyesi yetki ihlali (BFLA)** tespiti yapar.
+Tüm yetki bulguları `POTENTIAL` + **manuel doğrulama gerekli** olarak işaretlenir (PRD gereği).
+Hesap yoksa bu kontrol `NOT_TESTED` olarak rapora düşer — asla "güvenli" sayılmaz.
+
+### Durum modeli (PRD)
+- **Adım durumları:** PENDING/RUNNING/COMPLETED/FAILED/SKIPPED/**NOT_TESTED**/INCONCLUSIVE
+- **Bulgu durumları:** CONFIRMED/POTENTIAL/NOT_VULNERABLE/INCONCLUSIVE/FALSE_POSITIVE/REMEDIATED
+- **Araç kurulu değilse → NOT_TESTED** (asla NOT_VULNERABLE). Kapsam dışı hedefe istek atılmaz.
+- Sırlar/token'lar log ve raporda maskelenir.
+
+## Doğrulama & Korelasyon (PRD P2)
+
+Her tarama sonunda bulgular **doğrulama motorundan** geçer:
+- **Korelasyon:** Aynı sorunu birden çok araç bulduysa tek bulguda birleşir; kaynaklar
+  (tool'lar) ve kanıtlar toplanır. 2+ bağımsız araç doğrularsa → `CONFIRMED` + yüksek güven.
+- **FP ayıklama / confidence:** Deterministik gözlemler (eksik header, SPF/DMARC, zayıf TLS)
+  `CONFIRMED`; tek-sinyal (sürüm/200/Swagger/GraphQL introspection) → `POTENTIAL` + düşük güven;
+  otomatik doğrulanamayan (IDOR/BOLA/BFLA/iş-mantığı) asla auto-`CONFIRMED` olmaz, **manuel
+  kuyruğa** alınır.
+- **Retest:** Aynı tür+hedef için önceki çalışma otomatik bulunur (ya da `--baseline <findings.json>`);
+  bulgular **NEW / PERSISTENT** işaretlenir, kaybolanlar **REMEDIATED** olarak raporlanır.
+
+Raporda: CONFIRMED / Manuel Kuyruk / NOT_TESTED / Korelasyon / REMEDIATED sayıları, bulgu
+başına durum+güven+retest rozetleri, kaynak listesi ve ayrı **Manuel Doğrulama Kuyruğu** bölümü.
+
+## Envanter & derinleştirmeler (PRD P3)
+
+- **Asset Inventory:** domain↔IP↔servis↔subdomain↔cert ilişkileri, provenance ve dedup ile
+  `inventory.json`'a yazılır; raporda özet panel.
+- **External:** pasif **TLS sertifika/SAN envanteri** (SAN'daki alan adları envantere girer,
+  dolmuş/yaklaşan sertifika bulgusu), **DNS wildcard** tespiti, **amass** pasif + **crt.sh** CT
+  logları ile subdomain zenginleştirme.
+- **Nessus import:** `--import-nessus scan.nessus` (veya `.csv`) — bulgular korelasyona katılır
+  (aynı CVE'yi nmap/nuclei de bulduysa **birleşir → CONFIRMED**).
+- **Segment:** kaynak × hedef × servis × **beklenen politika** × sonuç matrisi;
+  `open` → ihlal, `filtered`/`open|filtered` → **belirsiz** (ACL/firewall farkı). Config
+  `segmentation.expected` ile beklenti tanımlanır.
+- **OSINT:** SPF/DMARC **hizalama** (sadece varlık değil — `~all`/`?all`, `p=none`, `pct<100`
+  zayıflıkları); e-posta PII **maskeli** raporlanır; typosquat (dnstwist).
+- **Internal:** **Certipy** (AD CS ESC yanlış yapılandırma, kimlikle), **ldapsearch** rootDSE.
+
+---
+
+## Kurulum (Kali / Debian / Ubuntu)
 
 ```bash
-git clone <repo-url> OneAttack
-cd OneAttack
 sudo bash install.sh
 ```
 
-Kurulum bir Python sanal ortamı (`.venv`) oluşturur ve araçları `/usr/local/bin` altına yerleştirir. Sonunda bir kurulum özeti ve eksik araç raporu gösterir.
+Tüm araçları (nuclei, httpx, naabu, netexec, responder, kerbrute, dnstwist,
+theHarvester, feroxbuster, subzy, gowitness…), nuclei şablonlarını ve Python
+bağımlılıklarını kurar; sonunda eksik araç raporu verir.
 
-Yalnızca Python bağımlılıklarını manuel kurmak için:
-
-```bash
-pip install -r requirements.txt
-```
+---
 
 ## Kullanım
 
-Kurulumdan sonra üretilen wrapper ile:
-
 ```bash
-./oneattack -d hedef.com
+# Etkileşimli (menü açılır — tür + hedef + mod sorar)
+python3 octoscan.py
+
+# Doğrudan (menüyü atla)
+python3 octoscan.py -t example.com --type external --mode hybrid
+
+# İç ağ / AD (CIDR)
+python3 octoscan.py -t 10.0.0.0/24 --type internal
+
+# Web + mod otomatik
+python3 octoscan.py -t example.com --type web --mode auto
+
+# Segmentasyon (config'teki ek segmentlerle birlikte)
+python3 octoscan.py -t 10.0.0.0/24 --type segment
+
+# OSINT / sosyal mühendislik yüzeyi
+python3 octoscan.py -t example.com --type osint
+
+# DoS/DDoS dayanıklılık kontrolü
+python3 octoscan.py -t example.com --type dos
+
+# Tam kapsamlı
+python3 octoscan.py -t example.com --type full
+
+# Simülasyon — hiçbir tarama çalışmaz, komut planını gösterir
+python3 octoscan.py -t 203.0.113.10 --type full --dry-run
 ```
 
-### Örnekler
-
-```bash
-# Tam pipeline (tüm aşamalar)
-./oneattack -d ornek.com
-
-# Belirli aşamaları çalıştır
-./oneattack -d ornek.com -s 2 3 4
-
-# Tek aşama bayrağı
-./oneattack -d ornek.com --stage5
-
-# Dış ağ pentest — IP hedefinde tam servis enumeration
-./oneattack -d 203.0.113.10
-
-# CIDR — önce host discovery (canlı IP), sonra her biri ayrı taranır
-./oneattack -t 203.0.113.0/28
-
-# DRY-RUN: hiçbir tarama çalışmaz, sadece çalışacak komutları gösterir
-./oneattack -t 203.0.113.0/28 --dry-run
-
-# Kesintiye uğrayan taramayı sürdür
-./oneattack -d ornek.com --resume
-
-# Doğrudan URL'lerle (seed modu)
-./oneattack -u https://ornek.com/path --single https://api.ornek.com
-./oneattack -U urls.txt
-
-# IP adresi hedefi (subdomain aşaması atlanır, IP doğrudan taranır)
-./oneattack -d 203.0.113.10
-./oneattack -d 203.0.113.0/24        # CIDR bloğu
-
-# Birden fazla hedef (domain ve/veya IP karışık) — her biri sırayla taranır
-./oneattack -t ornek.com 203.0.113.10 baska.com 198.51.100.0/24
-
-# Dosyadan hedef listesi (nmap -iL tarzı; satır başına domain/IP/CIDR)
-./oneattack -iL hedefler.txt
-
-# Yalnızca belirli aşamaları çalıştır
-./oneattack -d ornek.com -s 4 5
-```
-
-### Başlıca argümanlar
+### Argümanlar
 
 | Argüman | Açıklama |
 |---|---|
-| `-d, --domain` | Hedef alan adı veya IP/CIDR |
-| `-t, --targets` | Birden fazla hedef (domain / IP / CIDR); her biri sırayla taranır |
-| `-iL, --target-list` | Hedef listesi dosyası (nmap tarzı; satır başına domain/IP/CIDR) |
-| `-u, --url` | Bir veya daha fazla hedef URL |
-| `-U, --url-file` | URL listesi dosyası |
-| `--single` | Tek hedef URL |
-| `-s, --stages` | Çalıştırılacak aşama numaraları (1-6) |
-| `--stage1 … --stage6` | Yalnızca ilgili aşamayı çalıştır |
-| `--resume` | Önceki taramayı sürdür |
-| `--dry-run` | Simülasyon: hiçbir araç çalıştırılmaz, sadece çalışacak komutları gösterir |
-| `--no-host-discovery` | CIDR hedeflerini canlı host'lara genişletme (nmap -sn ping sweep'i atla) |
-| `--config` | Config dosyası yolu (varsayılan `config.yaml`) |
-| `--no-legal` | Yasal uyarıyı atla |
+| `-t, --targets` | Bir/çok hedef (domain / IP / CIDR) |
+| `-d, --domain` | Tek hedef kısayolu |
+| `-iL, --target-list` | Hedef listesi dosyası |
+| `--type` | Pentest türü (verilmezse menü açılır): external, internal, web, api, segment, osint, dos, full |
+| `--mode` | Çalışma modu: hybrid / manual / auto (verilmezse sorulur) |
+| `--profile` | Risk profili: safe-active / passive / authenticated / intrusive-opt-in |
+| `--baseline` | Retest için önceki `findings.json` yolu (verilmezse otomatik bulunur) |
+| `--import-nessus` | Nessus `.nessus`/`.csv` dosyasını içe aktar (korelasyona katılır) |
+| `--doctor` | Araç varlık/sürüm sağlık kontrolü yapıp çıkar (tarama yok) |
+| `--history` | Geçmiş çalışmaları karşılaştır (`history.html` üret) ve çık |
+| `--config` | Config yolu (varsayılan `pro_config.yaml`) |
+| `--output` | Çıktı kök dizini |
+| `--dry-run` | Simülasyon — komutları gösterir, çalıştırmaz |
+| `--no-host-discovery` | CIDR'leri canlı host'lara genişletme |
+| `--no-legal` | Yasal onayı atla |
+| `--yes` | Yol haritası onayını atla (otomasyon için) |
+| `-v, --verbose` | Ayrıntılı çıktı |
 
-## Pipeline Aşamaları
+---
 
-| # | Aşama | İçerik |
-|---|---|---|
-| 1 | Initial Attack | İlk keşif ve hedef doğrulama |
-| 2 | Subdomain Enumeration | Subdomain toplama |
-| 3 | Host Validation | httpx ile canlı host tespiti |
-| 4 | URL Discovery | URL toplama (katana, gau, wayback…) |
-| 5 | URL Categorisation | URL'lerin sınıflandırılması |
-| 6 | Port & Service Enum | *(sadece IP hedefleri, KATANA Faz 2-5)* host discovery (CIDR→canlı) → naabu TCP + nmap UDP → nmap derin servis/OS/NSE vulners (CVSS v3.1) → searchsploit → DNS/e-posta recon (SPF/DMARC/ASN) → servise özel enum (nikto/gobuster/enum4linux-ng/smbmap/snmpwalk/onesixtyone/ssh-audit/sslscan/ike-scan/gowitness/showmount) |
+## Yapılandırma (`pro_config.yaml`)
 
-## Yapılandırma
+Tüm anahtarlar koddaki anahtarlarla **birebir** aynıdır — yazdığınız her değer uygulanır.
 
-Tüm ayarlar [config.yaml](config.yaml) üzerinden yönetilir: thread/rate limit, API anahtarları (Shodan, Censys, GitHub, VirusTotal, Chaos, Hunter), araç bayrakları, wordlist yolları, çıktı formatları, PostgreSQL/Redis ve webhook bildirimleri.
+- `settings.*` — threads, rate_limit, full_port_scan, proxy (Burp), nuclei ayarları
+- `scope.out_of_scope_ips` / `exclude_ports` — kapsam koruması
+- `tools.wordlist_*` — wordlist yolları
+- `providers.*` — opsiyonel API anahtarları
+- **`internal.*`** — iç ağ: domain, username, password, userlist (kimlikli AD enum için)
+- **`segmentation.segments`** — segmentasyon testinde ek segmentler
+- `notifications.*` — Slack/Discord/Telegram bildirim
 
-API anahtarlarınızı `providers:` bölümüne, bildirim webhook'larınızı `notifications:` bölümüne ekleyin.
+---
 
-### Scope Enforcement (dış ağ pentest)
+## Operasyon (PRD P4)
 
-`config.yaml` → `scope:` bölümü tarama kapsamını **koddan zorla** sınırlar:
+```bash
+python3 octoscan.py --doctor                       # araç sağlık kontrolü
+python3 octoscan.py --history --type web -t site   # geçmiş trend dashboard
+```
+- **Doctor:** her aracın kurulu/sürüm durumunu segment segment raporlar; eksikler NOT_TESTED üretir.
+- **History:** aynı tür+hedef için risk/severity trendini + NEW/REMEDIATED deltasını `history.html`'de gösterir.
+- **PDF:** `output.formats`'a `pdf` eklenirse (varsayılan açık) weasyprint/wkhtmltopdf varsa `report.pdf` üretilir.
+- **Audit:** her çalışma `run_meta.json` (kapsam, profil, süre, doğrulama özeti) yazar.
+- **CI:** `.github/workflows/ci.yml` — 3 Python sürümünde `py_compile` + `pytest` (59 test).
 
-```yaml
-scope:
-  out_of_scope_ips: ["203.0.113.5", "198.51.100.0/29"]  # bu IP/CIDR'ler asla taranmaz
-  exclude_ports:    [3389, 445]                          # port taramalarından hariç
+Ayrıntı: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/SECURITY.md](docs/SECURITY.md)
+
+## Çıktı
+
+`output_pro/<tür>_<hedef>_<zaman>/` altında:
+
+- **`report.html`** — risk puanlı, severity/faz filtreli, arama kutulu dashboard
+- **`report.md`** — yönetici özeti + bulgu detayları
+- **`report.pdf`** — PDF rapor (converter kuruluysa)
+- **`findings.json`** — makine-okunur tam döküm
+- **`inventory.json`** — varlık envanteri · **`run_meta.json`** — çalışma metadata'sı
+- `01_network/`, `02_web/`, `03_api/`, `internal/`, `segmentation/`, `dos/`, `osint/` — ham araç çıktıları
+- `pro.log` — çalıştırılan tüm komutların kaydı
+
+---
+
+## Mimari
+
+```
+octoscan.py        → CLI + interaktif menü + orkestratör
+pro_core.py             → config, komut çalıştırma, hedef işleme, Finding modeli, HTTP, menü yardımcıları
+pro_methodologies.py    → 8 pentest türü (metodoloji): yol haritası + çalıştırıcı
+pro_phases.py           → düşük seviye tarama blokları (NetworkPhase/WebPhase/ApiPhase) + mod kapıları
+pro_report.py           → HTML + Markdown + JSON üreticiler
+pro_config.yaml         → yapılandırma
+install.sh          → araç kurulumu
 ```
 
-- **`out_of_scope_ips`** — listedeki IP/CIDR ile kesişen hedefler otomatik atlanır (uyarı verilir). Yanlışlıkla kapsam dışı sistem taramayı önler.
-- **`exclude_ports`** — naabu ve nmap taramalarına `--exclude-ports` olarak uygulanır.
+## Notlar
 
-> 💡 Gerçek taramadan önce `--dry-run` ile hangi komutların hangi hedeflere çalışacağını doğrulayın — hiçbir tarama gerçekleşmez.
+- **Root önerilir:** naabu/masscan SYN, nmap `-sU`/`-O`, responder root ister (Kali'de genelde root).
+- Araç yoksa ilgili adım **zarifçe atlanır** — eksik araçlar başta raporlanır.
+- Her bulgu otomatik üretilir ve **manuel doğrulanmalıdır**.
+- `Ctrl+C` bir kez: mevcut aracı durdurur · iki kez: çıkar (yine de rapor üretilir).
 
-## Çıktılar
-
-Sonuçlar `output/` altına hedef ve zaman damgasıyla adlandırılmış klasörlerde yazılır. Üretilen rapor formatları [config.yaml](config.yaml) `output.format` listesiyle belirlenir (varsayılan: `json`, `html`, `markdown`, `xml`):
-
-- `SUMMARY.json` — yapılandırılmış özet (JSON)
-- `report.html` / `oneattack_full_report.html` — etkileşimli HTML rapor
-- `report.md` — Markdown rapor (özet + bulgu/host/subdomain tabloları)
-- `report.xml` — makine-okunur XML rapor
-
-## Lisans
-
-[MIT License](LICENSE) — Copyright (c) 2026 Berdan
+_Octoscan — yetkili güvenlik testleri içindir._

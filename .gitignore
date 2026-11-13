@@ -4,5 +4,7 @@ __pycache__/
 *.pyc
 results/
 output/
+output_pro/
 install.log
+install_pro.log
 *.log
