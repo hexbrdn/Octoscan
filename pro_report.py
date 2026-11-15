@@ -231,6 +231,20 @@ def build_html(outdir, meta: dict, store, ctx=None) -> Path:
 <table class="mini"><thead><tr><th>Port</th><th>Proto</th><th>Servis</th>
 <th>Sürüm</th></tr></thead><tbody>{pr}</tbody></table></section>"""
 
+    # Tarama bütünlüğü uyarısı (P5) — eksik/kesilmişse görünür şerit
+    comp = meta.get("completeness") or {}
+    comp_html = ""
+    if comp and not comp.get("complete", True):
+        if comp.get("interrupted"):
+            msg = "Tarama kullanıcı tarafından durduruldu — sonuçlar KISMİdir."
+        else:
+            fs = ", ".join(comp.get("failed_steps", [])) or "bilinmeyen adım"
+            msg = f"Bazı adımlar başarısız oldu ({fs}) — rapor EKSİK olabilir."
+        comp_html = (f'<div style="background:#7f1d1d;color:#fecaca;padding:12px 16px;'
+                     f'border-radius:10px;margin:14px 0;font-weight:600">'
+                     f'⚠ TARAMA EKSİK TAMAMLANDI — {_e(msg)} '
+                     f'Bulgu YOKLUĞU, güvenli olduğu anlamına gelmez.</div>')
+
     # Asset inventory özeti (P3)
     inv = (meta.get("inventory") or {}).get("counts", {})
     inv_html = ""
@@ -395,6 +409,7 @@ code {{ background:var(--bg); padding:2px 5px; border-radius:4px; font-size:12px
   </div>
 </header>
 <div class="wrap">
+  {comp_html}
   <div class="cards">{cards}</div>
   <div class="stats">{stats}</div>
 

@@ -113,6 +113,36 @@ def set_active_scope(scope):
     _ACTIVE_SCOPE = scope
 
 
+# ── İstemci-tarafı hız sınırı (yerleşik HTTP probları için) ───────────────────
+_RATE_LOCK = threading.Lock()
+_LAST_REQ = [0.0]
+
+
+def _throttle(cfg):
+    """settings.http_rate (istek/sn) uyarınca istekleri yavaşlatır + jitter ekler.
+    0/boş = sınırsız. 'safe-active' iddiasının gerçek karşılığı budur."""
+    try:
+        rate = float(cfg_get(cfg, "settings", "http_rate", default=0) or 0)
+    except Exception:
+        rate = 0
+    if rate <= 0:
+        return
+    interval = 1.0 / rate
+    try:
+        jmax = float(cfg_get(cfg, "settings", "http_jitter_ms", default=0) or 0) / 1000.0
+    except Exception:
+        jmax = 0.0
+    with _RATE_LOCK:
+        now = time.time()
+        wait = (_LAST_REQ[0] + interval) - now
+        if wait > 0:
+            time.sleep(wait)
+        if jmax > 0:
+            import random as _r
+            time.sleep(_r.uniform(0, jmax))
+        _LAST_REQ[0] = time.time()
+
+
 def set_verbose(v: bool):
     global VERBOSE
     VERBOSE = bool(v)
@@ -217,6 +247,8 @@ DEFAULT_CONFIG = {
     "settings": {
         "threads": 40,
         "rate_limit": 500,        # paket/sn (naabu/masscan)
+        "http_rate": 20,          # istek/sn (yerleşik HTTP probları; 0=sınırsız)
+        "http_jitter_ms": 120,    # istek başına rastgele gecikme (ms)
         "timeout": 20,            # saniye (HTTP)
         "nmap_timing": "T4",
         "udp_top_ports": 50,
@@ -1017,6 +1049,7 @@ def http_fetch(url: str, cfg: dict, timeout=None, method="GET",
                         "headers": {}, "body_snip": "", "server": "", "len": 0}
         except Exception:
             pass
+    _throttle(cfg)   # istemci-tarafı hız sınırı (safe-active düşük etki)
     timeout = timeout or int(cfg_get(cfg, "settings", "timeout", default=20))
     ua = cfg_get(cfg, "settings", "user_agent", default="Octoscan")
     proxy = (cfg_get(cfg, "settings", "proxy", default="") or "").strip()

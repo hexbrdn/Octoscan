@@ -163,6 +163,7 @@ python3 octoscan.py -t 203.0.113.10 --type full --dry-run
 | `--profile` | Risk profili: safe-active / passive / authenticated / intrusive-opt-in |
 | `--baseline` | Retest için önceki `findings.json` yolu (verilmezse otomatik bulunur) |
 | `--import-nessus` | Nessus `.nessus`/`.csv` dosyasını içe aktar (korelasyona katılır) |
+| `--resume` | Önceki çalışmada TAM tamamlanan hedefleri atla (çoklu hedef sürdürme) |
 | `--doctor` | Araç varlık/sürüm sağlık kontrolü yapıp çıkar (tarama yok) |
 | `--history` | Geçmiş çalışmaları karşılaştır (`history.html` üret) ve çık |
 | `--config` | Config yolu (varsayılan `pro_config.yaml`) |

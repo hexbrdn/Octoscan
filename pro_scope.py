@@ -65,6 +65,7 @@ class ScopeManager:
         # İstek bütçesi & zaman penceresi
         self.request_budget = int(scope.get("request_budget", 0) or 0)  # 0 = sınırsız
         self._requests = 0
+        self.budget_hit = False      # bütçe tükendi mi? (sessiz atlamayı görünür kılar)
         self.time_window = scope.get("time_window") or {}  # {"start":"HH:MM","end":"HH:MM"}
 
         self.blocked_log = []  # kapsam dışı reddedilenler (audit)
@@ -183,7 +184,10 @@ class ScopeManager:
             return False
         if u.scheme and u.scheme.lower() not in self.allowed_protocols:
             return False
-        if not self.has_budget() or not self.in_time_window():
+        if not self.has_budget():
+            self.budget_hit = True      # bütçe tükendi — çağıran görünür kılar
+            return False
+        if not self.in_time_window():
             return False
         host = u.hostname or ""
         port = u.port or (443 if u.scheme == "https" else 80)
@@ -232,5 +236,6 @@ class ScopeManager:
             "allowed_ports": sorted(self.allowed_ports),
             "request_budget": self.request_budget,
             "requests_made": self._requests,
+            "budget_hit": self.budget_hit,
             "blocked_count": len(self.blocked_log),
         }

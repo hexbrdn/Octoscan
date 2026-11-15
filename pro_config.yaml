@@ -7,6 +7,8 @@
 settings:
   threads: 40                    # httpx / genel eşzamanlılık
   rate_limit: 500                # taban paket hızı (naabu/masscan ×10-20 ölçeklenir)
+  http_rate: 20                  # yerleşik HTTP probları: istek/sn (0=sınırsız, düşür=daha sessiz)
+  http_jitter_ms: 120            # istek başına rastgele gecikme (ms) — WAF/IPS dostu
   timeout: 20                    # HTTP istek zaman aşımı (sn)
   nmap_timing: "T4"              # nmap -T hız şablonu (T0-T5)
   udp_top_ports: 50             # UDP taramasında taranacak top port

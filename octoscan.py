@@ -35,6 +35,7 @@ from pro_phases import ScanContext
 from pro_scope import ScopeManager
 from pro_adapter import register_coverage_gaps
 from pro_validation import validate, find_previous_baseline
+from pro_orchestrator import is_target_completed
 from pro_nessus import import_nessus
 from pro_doctor import print_doctor
 from pro_history import collect_runs, build_history_html
@@ -145,13 +146,17 @@ def _fmt_dur(sec):
 
 
 def scan_target(target, cfg, methodology, mode, out_root, profile="safe-active",
-                scope=None, baseline=None, nessus=None):
+                all_targets=None, baseline=None, nessus=None):
     """Tek hedefte seçilen metodolojiyi çalıştırır ve rapor üretir."""
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     outdir = out_root / f"{methodology.key}_{safe_name(target)}_{ts}"
     outdir.mkdir(parents=True, exist_ok=True)
     log = setup_logger(outdir / "pro.log")
     store = FindingStore()
+    # HEDEF-BAŞI scope: taze istek bütçesi (çoklu hedefte bütçe paylaşılmaz).
+    # Tüm yetkili hedefleri bilir (çapraz in-scope), ama sayaç her hedefte sıfırlanır.
+    scope = ScopeManager(cfg, all_targets or [target])
+    set_active_scope(scope)
     ctx = ScanContext(target, cfg, outdir, store, log, mode=mode,
                       profile=profile, scope=scope)
 
@@ -168,15 +173,35 @@ def scan_target(target, cfg, methodology, mode, out_root, profile="safe-active",
         sub(f"{n_nt} araç eksik → NOT_TESTED olarak işaretlendi")
 
     t0 = time.time()
+    interrupted = False
     try:
         methodology.run(ctx)
     except KeyboardInterrupt:
         warn("Kullanıcı tarafından durduruldu — rapora geçiliyor")
+        interrupted = True
     except Exception as e:
         err(f"Metodoloji hatası: {e}")
         log.exception("Metodoloji fatal")
     core.INT.reset()
     duration = _fmt_dur(time.time() - t0)
+
+    # ── Tarama bütünlüğü (completeness) + bütçe tükenişi (görünür) ──────────
+    track = ctx.tracker.summary()
+    complete = track["complete"] and not interrupted
+    if not complete:
+        reason = ("kullanıcı durdurdu" if interrupted
+                  else f"başarısız adım(lar): {', '.join(track['failed_steps'])}")
+        warn(f"⚠ Tarama EKSİK tamamlandı — {reason}")
+    if scope.summary().get("budget_hit"):
+        warn(f"⚠ İstek bütçesi ({scope.request_budget}) tükendi — bazı kontroller "
+             f"eksik kalmış olabilir (config scope.request_budget).")
+        store.add(core.Finding(
+            title="İstek bütçesi tükendi — tarama kapsamı sınırlandı", severity="info",
+            phase=methodology.key, category="coverage", target=target,
+            step_state="NOT_TESTED", status="INCONCLUSIVE",
+            description=f"scope.request_budget={scope.request_budget} aşıldı; "
+            "bütçe tükendikten sonraki HTTP kontrolleri çalıştırılmadı.",
+            tool="scope-manager"))
 
     # ── Nessus import (P3): dış araç bulgularını korelasyona kat ────────────
     if nessus:
@@ -199,6 +224,8 @@ def scan_target(target, cfg, methodology, mode, out_root, profile="safe-active",
         "scope": (scope.summary() if scope else {}),
         "validation": vsum,
         "inventory": ctx.inventory.summary(),
+        "completeness": {"complete": complete, "interrupted": interrupted,
+                         "failed_steps": track["failed_steps"]},
     }
     # Asset inventory'yi ayrı dosyaya da yaz (P3)
     try:
@@ -227,6 +254,8 @@ def scan_target(target, cfg, methodology, mode, out_root, profile="safe-active",
             "reports": {k: str(v) for k, v in paths.items()},
             "nessus_imported": bool(nessus), "retest_baseline": base or "",
             "dry_run": core.DRY_RUN,
+            "completeness": {"complete": complete, "interrupted": interrupted},
+            "steps": track["steps"],
         }
         (outdir / "run_meta.json").write_text(
             _json.dumps(run_meta, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -247,6 +276,9 @@ def scan_target(target, cfg, methodology, mode, out_root, profile="safe-active",
           f"korelasyon:{vsum['correlated_groups']}"
           + (f" · {C.BLUE}REMEDIATED:{vsum['remediated']}{C.RESET}"
              if vsum['remediated'] else ""))
+    comp_txt = (f"{C.GREEN}TAM{C.RESET}" if complete
+                else f"{C.RED}EKSİK ({', '.join(track['failed_steps']) or 'kesildi'}){C.RESET}")
+    print(f"  Bütünlük: {comp_txt}")
     print(f"  HTML: {paths.get('html','-')}\n")
 
     notify(cfg, f"[Octoscan] {target} · {methodology.name} tamamlandı — "
@@ -368,6 +400,8 @@ def main():
                    help="CIDR'leri canlı host'lara genişletme")
     p.add_argument("--no-legal", action="store_true")
     p.add_argument("--yes", action="store_true", help="Yol haritası onayını atla")
+    p.add_argument("--resume", action="store_true",
+                   help="Önceki çalışmada TAM tamamlanan hedefleri atla (çoklu hedef sürdürme)")
     p.add_argument("--doctor", action="store_true",
                    help="Araç varlık/sürüm sağlık kontrolü yapıp çıkar")
     p.add_argument("--history", action="store_true",
@@ -383,18 +417,18 @@ def main():
         print_doctor()
         return
 
-    cfg0 = load_config(args.config)
-    out_root0 = Path(args.output) if args.output else \
-        BASE_DIR / cfg_get(cfg0, "output", "directory", default="output_pro")
+    cfg = load_config(args.config)
+    out_root = Path(args.output) if args.output else \
+        BASE_DIR / cfg_get(cfg, "output", "directory", default="output_pro")
 
     # ── History: geçmiş çalışma trendi (tarama yapmaz) ──────────────────────
     if args.history:
         tgts = _collect_targets(args)
-        runs = collect_runs(out_root0, type_key=args.type,
+        runs = collect_runs(out_root, type_key=args.type,
                             target=(tgts[0] if tgts else None))
         if not runs:
             err("Karşılaştırılacak çalışma bulunamadı (output_pro boş mu?)"); return
-        hp = build_history_html(out_root0, runs, title="Geçmiş karşılaştırma")
+        hp = build_history_html(out_root, runs, title="Geçmiş karşılaştırma")
         ok(f"Geçmiş raporu: {hp}  ({len(runs)} çalışma)")
         try:
             import webbrowser
@@ -404,8 +438,6 @@ def main():
         return
     if args.dry_run:
         print(f"{C.YELLOW}{C.BOLD}  ⚙  DRY-RUN — hiçbir tarama gerçekten çalışmayacak.{C.RESET}")
-
-    cfg = load_config(args.config)
 
     # Menü / seçim akışı
     meth, targets, mode, profile = interactive_select(args)
@@ -433,16 +465,12 @@ def main():
         if not targets:
             err("Host discovery sonrası hedef kalmadı"); sys.exit(1)
 
-    out_root = Path(args.output) if args.output else \
-        BASE_DIR / cfg_get(cfg, "output", "directory", default="output_pro")
     out_root.mkdir(parents=True, exist_ok=True)
 
-    # ── Scope Manager: yetkili hedeflerden kapsam kur + global zorlama ──────
-    scope = ScopeManager(cfg, targets)
-    set_active_scope(scope)
-    sc = scope.summary()
+    # ── Scope özeti (zorlama hedef-başı scan_target içinde taze bütçeyle kurulur) ──
+    sc = ScopeManager(cfg, targets).summary()
     info(f"Kapsam: {len(sc['authorized_domains'])} domain, "
-         f"{len(sc['authorized_networks'])} ağ · bütçe: "
+         f"{len(sc['authorized_networks'])} ağ · bütçe/hedef: "
          f"{sc['request_budget'] or 'sınırsız'}")
 
     _tool_precheck(meth)
@@ -456,14 +484,21 @@ def main():
         show_roadmap(meth, targets, mode, profile, cfg)
 
     info(f"{len(targets)} hedef · {meth.name} · {mode.upper()} mod · {profile} profil")
+    skipped_resume = 0
     for i, tgt in enumerate(targets, 1):
         if core.INT.hard():
             break
+        # Resume: önceki çalışmada TAM tamamlanan hedefi atla
+        if args.resume and is_target_completed(out_root, meth.key, tgt):
+            info(f"[{i}/{len(targets)}] {tgt} — resume: zaten tamamlanmış, atlanıyor")
+            skipped_resume += 1
+            continue
         if len(targets) > 1:
             print(f"\n{C.MAGENTA}{C.BOLD}[{i}/{len(targets)}] {tgt}{C.RESET}")
         try:
-            scan_target(tgt, cfg, meth, mode, out_root, profile=profile, scope=scope,
-                        baseline=args.baseline, nessus=args.import_nessus)
+            scan_target(tgt, cfg, meth, mode, out_root, profile=profile,
+                        all_targets=targets, baseline=args.baseline,
+                        nessus=args.import_nessus)
         except SystemExit:
             raise
         except Exception as e:
@@ -472,7 +507,9 @@ def main():
                 raise
 
     if len(targets) > 1:
-        ok(f"Tüm hedefler tamamlandı ({len(targets)}/{len(targets)})")
+        done = len(targets) - skipped_resume
+        ok(f"Tüm hedefler tamamlandı ({done} tarandı"
+           + (f", {skipped_resume} resume-atlandı" if skipped_resume else "") + ")")
 
 
 if __name__ == "__main__":

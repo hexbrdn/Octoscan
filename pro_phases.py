@@ -30,6 +30,7 @@ from pro_auth import AuthManager
 from pro_authz import run_authz_tests
 from pro_adapter import ZapAdapter, ArjunAdapter, SchemathesisAdapter, SqlmapAdapter
 from pro_inventory import AssetInventory
+from pro_orchestrator import RunTracker
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -51,6 +52,7 @@ class ScanContext:
         self.target_ip = resolve_ip(self.target) or ""
         self.host = extract_host(self.target) or self.target
         self.inventory = AssetInventory()   # birleşik varlık envanteri (P3)
+        self.tracker = RunTracker()         # adım durum takibi + izolasyon (P5)
         # Fazlar arası paylaşılan durum
         self.state = {
             "open_ports": [],        # [{port,proto,service,version}]
@@ -95,6 +97,27 @@ class ScanContext:
             return ask_yes_no(f"{tag}Adımı çalıştır → {title}?", default=not aggressive)
         return True
 
+    def step(self, title: str, fn, aggressive: bool = False):
+        """Bir adımı gate (mod/profil) + izolasyon + durum takibiyle çalıştırır.
+        Çöken adım SONRAKİLERİ DURDURMAZ; FAILED olarak kaydedilir (completeness)."""
+        if not self.gate(title, aggressive):
+            self.tracker.skip(title)
+            return None
+        rec = self.tracker.start(title)
+        try:
+            result = fn()
+            self.tracker.complete(rec)
+            return result
+        except KeyboardInterrupt:
+            self.tracker.fail(rec, "kullanıcı durdurdu")
+            raise
+        except Exception as e:
+            self.tracker.fail(rec, str(e))
+            err(f"Adım başarısız [{title}]: {e}")
+            if self.log:
+                self.log.exception(f"step '{title}'")
+            return None
+
 
 # ════════════════════════════════════════════════════════════════════════════
 # FAZ 1 — DIŞ AĞ (External Network)
@@ -131,17 +154,17 @@ class NetworkPhase:
             ip = str(as_network(ctx.target))
 
         # 1) DNS & e-posta güvenliği (domain hedefleri) + ASN/whois (her ikisi)
-        if ctx.gate("Pasif DNS / whois / ASN recon"):
-            self._recon_dns_whois(ip)
+        ctx.step("Pasif DNS / whois / ASN recon", lambda: self._recon_dns_whois(ip))
 
         # 2) Port keşfi
         if not tool_exists("nmap") and not tool_exists("naabu") and not tool_exists("masscan"):
             warn("nmap/naabu/masscan yok — port keşfi atlanıyor")
             return
-        if not ctx.gate("Tam port taraması (naabu/masscan)", aggressive=True):
-            sub("Port taraması atlandı — Dış Ağ fazı sonlanıyor")
+        ports = ctx.step("Tam port taraması (naabu/masscan)",
+                         lambda: self._discover_ports(ip), aggressive=True)
+        if ports is None:
+            sub("Port taraması yapılmadı — Dış Ağ fazı sonlanıyor")
             return
-        ports = self._discover_ports(ip)
         if not ports:
             warn("Açık port bulunamadı")
             ctx.finding(title="Açık TCP portu bulunamadı", severity="info",
@@ -153,8 +176,10 @@ class NetworkPhase:
            f"{' …' if len(ports) > 25 else ''}")
 
         # 3) Derin nmap (servis/sürüm/OS + NSE vuln)
-        if ctx.gate("Derin nmap servis/sürüm + NSE vuln/CVE", aggressive=True):
-            services, cves = self._nmap_deep(ip, ports)
+        deep = ctx.step("Derin nmap servis/sürüm + NSE vuln/CVE",
+                        lambda: self._nmap_deep(ip, ports), aggressive=True)
+        if deep:
+            services, cves = deep
         else:
             services = [{"port": p, "proto": "tcp",
                          "service": WELL_KNOWN.get(p, "unknown"), "version": ""}
@@ -180,21 +205,21 @@ class NetworkPhase:
                 evidence=cv["detail"], tool="nmap-nse", cve=cv["cve"], cvss=cv["cvss"])
 
         # 4) UDP taraması
-        udp = self._udp_scan(ip) if ctx.gate("UDP taraması (top portlar)", aggressive=True) else []
+        udp = ctx.step("UDP taraması (top portlar)",
+                       lambda: self._udp_scan(ip), aggressive=True) or []
         services_all = services + udp
 
         # 5) searchsploit eşleme (pasif)
-        if ctx.gate("searchsploit CVE/exploit eşleme"):
-            self._searchsploit(ip)
+        ctx.step("searchsploit CVE/exploit eşleme", lambda: self._searchsploit(ip))
 
         # 6) Servise özel kontroller
-        if ctx.gate("Servise özel kontroller (SMB/SNMP/SSH/TLS/…)", aggressive=True):
-            self._service_modules(ip, services_all)
+        ctx.step("Servise özel kontroller (SMB/SNMP/SSH/TLS/…)",
+                 lambda: self._service_modules(ip, services_all), aggressive=True)
 
         # 7) Asset inventory + pasif TLS sertifika/SAN envanteri (P3)
         self._inventory_network(ip, services_all)
-        if ctx.gate("Pasif TLS sertifika/SAN envanteri"):
-            self._tls_cert_passive(ip, services_all)
+        ctx.step("Pasif TLS sertifika/SAN envanteri",
+                 lambda: self._tls_cert_passive(ip, services_all))
 
         # Web portlarını Faz 2 için hazırla
         self._collect_web_bases(ip, services_all)
@@ -1039,10 +1064,10 @@ class WebPhase:
         phase_banner("FAZ 2 — WEB UYGULAMASI",
                      "subdomain · httpx · nuclei · içerik keşfi · header/CORS · "
                      "JS secret · exposed files · takeover")
-        # Subdomain (yalnızca domain hedefleri)
-        hosts = self._subdomains() if ctx.gate("Subdomain enumeration") else [ctx.host]
-        # httpx ile canlı web host tespiti
-        alive = self._httpx(hosts)
+        # Subdomain (yalnızca domain hedefleri) — izole adım
+        hosts = ctx.step("Subdomain enumeration", lambda: self._subdomains()) or [ctx.host]
+        # httpx ile canlı web host tespiti (çekirdek adım — izole)
+        alive = ctx.step("httpx canlı host tespiti", lambda: self._httpx(hosts)) or []
         # Faz 1'den gelen IP web portlarını da ekle
         for b in ctx.state.get("web_bases", []):
             if b not in alive:
@@ -1054,46 +1079,25 @@ class WebPhase:
         ctx.state["alive_urls"] = alive
         ok(f"Canlı web host: {len(alive)}")
 
-        # Header + CORS + WAF (pasif)
-        if ctx.gate("Güvenlik başlıkları + CORS + cookie analizi"):
-            self._headers_cors(alive)
-        # Exposed sensitive files (pasif ama hedefe istek atar)
-        if ctx.gate("Hassas dosya ifşası kontrolü (.git/.env/yedek)"):
-            self._exposed_files(alive)
-        # nuclei — asıl zafiyet tarayıcı (gürültülü)
-        if ctx.gate("nuclei zafiyet taraması", aggressive=True):
-            self._nuclei(alive)
-        # İçerik/dizin keşfi (gürültülü — brute)
-        if ctx.gate("İçerik/dizin keşfi (feroxbuster/ffuf)", aggressive=True):
-            self._content_discovery(alive)
-        # Crawl + historical URL toplama
-        if ctx.gate("Crawl + geçmiş URL toplama (katana/gau)"):
-            self._crawl(alive)
-        # ZAP baseline taraması (safe-active)
-        if ctx.gate("ZAP baseline taraması", aggressive=True):
-            self._zap(alive)
-        # Gizli parametre keşfi (arjun)
-        if ctx.gate("Gizli parametre keşfi (arjun)"):
-            self._arjun(alive)
-        # Kimlikli oturum + 2-hesap yetki testi (IDOR/BOLA/BFLA)
-        if ctx.gate("Kimlikli oturum + yetki karşılaştırması (IDOR/BOLA)", aggressive=True):
-            self._auth_authz(alive, phase="web")
-        # Aktif girdi testleri — yalnız GİRİŞKEN profil (opt-in)
-        if ctx.profile == "intrusive-opt-in" and \
-                ctx.gate("Aktif XSS/SQLi testleri (dalfox/sqlmap)", aggressive=True):
-            self._active_input_tests()
-        # JS secret analizi
-        if ctx.gate("JS secret analizi"):
-            self._js_secrets()
-        # Subdomain takeover
-        if ctx.gate("Subdomain takeover kontrolü"):
-            self._takeover(hosts)
-        # CMS (WordPress) taraması
-        if ctx.gate("CMS (WordPress) taraması"):
-            self._cms(alive)
-        # Screenshot
-        if ctx.gate("Ekran görüntüleri (gowitness)"):
-            self._screenshot(alive)
+        ctx.step("Güvenlik başlıkları + CORS + cookie analizi",
+                 lambda: self._headers_cors(alive))
+        ctx.step("Hassas dosya ifşası kontrolü (.git/.env/yedek)",
+                 lambda: self._exposed_files(alive))
+        ctx.step("nuclei zafiyet taraması", lambda: self._nuclei(alive), aggressive=True)
+        ctx.step("İçerik/dizin keşfi (feroxbuster/ffuf)",
+                 lambda: self._content_discovery(alive), aggressive=True)
+        ctx.step("Crawl + geçmiş URL toplama (katana/gau)", lambda: self._crawl(alive))
+        ctx.step("ZAP baseline taraması", lambda: self._zap(alive), aggressive=True)
+        ctx.step("Gizli parametre keşfi (arjun)", lambda: self._arjun(alive))
+        ctx.step("Kimlikli oturum + yetki karşılaştırması (IDOR/BOLA)",
+                 lambda: self._auth_authz(alive, phase="web"), aggressive=True)
+        if ctx.profile == "intrusive-opt-in":
+            ctx.step("Aktif XSS/SQLi testleri (dalfox/sqlmap)",
+                     lambda: self._active_input_tests(), aggressive=True)
+        ctx.step("JS secret analizi", lambda: self._js_secrets())
+        ctx.step("Subdomain takeover kontrolü", lambda: self._takeover(hosts))
+        ctx.step("CMS (WordPress) taraması", lambda: self._cms(alive))
+        ctx.step("Ekran görüntüleri (gowitness)", lambda: self._screenshot(alive))
 
     # ── Subdomain ────────────────────────────────────────────────────────
     def _subdomains(self) -> list:
@@ -1655,27 +1659,19 @@ class ApiPhase:
             ctx.artifact("api", "API endpoint listesi",
                          ctx.d("03_api", "api_endpoints.txt"), ctx.host)
 
-        # Her canlı base için API doküman/spec keşfi
-        if ctx.gate("Swagger/OpenAPI doküman keşfi"):
-            self._discover_specs(alive)
-        # GraphQL introspection
-        if ctx.gate("GraphQL introspection kontrolü"):
-            self._graphql(alive, api_urls)
-        # JWT analizi (yanıtlardan)
-        if ctx.gate("JWT analizi"):
-            self._jwt_analysis(alive, api_urls)
-        # Şema tabanlı test (Schemathesis) — spec bulunduysa
-        if ctx.gate("Schemathesis şema tabanlı test", aggressive=True):
-            self._schemathesis(alive)
-        # Kimlikli 2-hesap API yetki testi (BOLA/BFLA)
-        if ctx.gate("API yetki karşılaştırması (BOLA/BFLA)", aggressive=True):
-            WebPhase(ctx)._auth_authz(api_urls or alive, phase="api")
-        # API endpoint fuzzing (keşif amaçlı — gürültülü)
-        if ctx.gate("API endpoint fuzzing (ffuf)", aggressive=True):
-            self._api_fuzz(alive)
-        # nuclei exposures/tokens (API URL'lerine)
-        if ctx.gate("nuclei API/exposure taraması", aggressive=True):
-            self._nuclei_api(api_urls)
+        ctx.step("Swagger/OpenAPI doküman keşfi", lambda: self._discover_specs(alive))
+        ctx.step("GraphQL introspection kontrolü",
+                 lambda: self._graphql(alive, api_urls))
+        ctx.step("JWT analizi", lambda: self._jwt_analysis(alive, api_urls))
+        ctx.step("Schemathesis şema tabanlı test",
+                 lambda: self._schemathesis(alive), aggressive=True)
+        ctx.step("API yetki karşılaştırması (BOLA/BFLA)",
+                 lambda: WebPhase(ctx)._auth_authz(api_urls or alive, phase="api"),
+                 aggressive=True)
+        ctx.step("API endpoint fuzzing (ffuf)",
+                 lambda: self._api_fuzz(alive), aggressive=True)
+        ctx.step("nuclei API/exposure taraması",
+                 lambda: self._nuclei_api(api_urls), aggressive=True)
 
     def _filter_api_urls(self, urls) -> list:
         pat = re.compile(r"/(api|v\d+|graphql|rest|rpc|gql|service|endpoint|swagger|"
@@ -1798,6 +1794,15 @@ class ApiPhase:
         if pro_core.DRY_RUN:
             print(f"  {C.YELLOW}[DRY-RUN]{C.RESET} {C.DIM}http:{C.RESET} POST {url}")
             return {"ok": False, "dry": True}
+        # kapsam + hız sınırı (yerleşik GraphQL probu da uyar)
+        sc = getattr(pro_core, "_ACTIVE_SCOPE", None)
+        if sc is not None:
+            try:
+                if not sc.in_scope_url(url):
+                    return {"ok": False, "out_of_scope": True}
+            except Exception:
+                pass
+        pro_core._throttle(self.cfg)
         try:
             ctx_ssl = ssl.create_default_context()
             ctx_ssl.check_hostname = False

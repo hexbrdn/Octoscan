@@ -159,9 +159,12 @@ class InternalNetwork(Methodology):
                 if pro_core.INT.hard():
                     break
                 sub(f"İç host taranıyor: {h}")
+                # alt host: onaysız akış ama scope/profil MİRAS alınır (tutarlılık)
                 sub_ctx = ScanContext(h, ctx.cfg, ctx.outdir, ctx.store, ctx.log,
-                                      mode="auto")  # alt host: onaysız akış
+                                      mode="auto", profile=ctx.profile, scope=ctx.scope)
                 NetworkPhase(sub_ctx).run()
+                # alt host adım durumlarını ana tracker'a taşı (completeness)
+                ctx.tracker.steps.extend(sub_ctx.tracker.steps)
 
         # 3) SMB toplu enum (netexec/crackmapexec)
         nxc = ("nxc" if tool_exists("nxc") else

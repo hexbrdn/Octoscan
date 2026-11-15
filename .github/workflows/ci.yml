@@ -31,7 +31,7 @@ jobs:
         run: python -m py_compile pro_core.py pro_scope.py pro_adapter.py pro_auth.py
              pro_authz.py pro_validation.py pro_inventory.py pro_nessus.py
              pro_doctor.py pro_history.py pro_phases.py pro_methodologies.py
-             pro_report.py octoscan.py
+             pro_report.py pro_orchestrator.py octoscan.py
 
       - name: Testler (pytest)
         run: pytest -q
