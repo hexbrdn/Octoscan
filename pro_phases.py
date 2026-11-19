@@ -500,7 +500,7 @@ class NetworkPhase:
         if not pro_core.DRY_RUN and not xml.exists():
             return
         info("searchsploit — servis sürümlerini Exploit-DB ile eşliyor")
-        _, out = run(f"searchsploit --nmap {xml} --color=false",
+        _, out = run(f"searchsploit --nmap {xml}",
                      timeout=300, log=self.log, label="searchsploit", retries=0)
         if not out or not out.strip():
             return
@@ -700,7 +700,12 @@ class NetworkPhase:
         ctx = self.ctx
         if tool_exists("onesixtyone"):
             of = ctx.d("01_network", "enum_snmp_onesixtyone.txt")
-            run(f"onesixtyone {ip} public private manager", out_file=of,
+            # onesixtyone tek positional community alır; çoklu için -c <dosya> gerekir
+            comm = ctx.d("01_network", "snmp_communities.txt")
+            if not pro_core.DRY_RUN:
+                write_lines(comm, ["public", "private", "manager", "community",
+                                   "admin", "cisco", "default"])
+            run(f"onesixtyone -c {comm} {ip}", out_file=of,
                 timeout=120, log=self.log, label="onesixtyone", retries=0)
             ctx.artifact("network", "onesixtyone (SNMP)", of, ip)
             if re.search(r"\[(public|private|manager)\]", read_text(of)):
@@ -1139,7 +1144,7 @@ class WebPhase:
         # amass pasif (P3)
         if tool_exists("amass"):
             f = d / "amass.txt"
-            run(f"amass enum -passive -d {host} -silent -o {f}", timeout=900,
+            run(f"amass enum -passive -nocolor -d {host} -o {f}", timeout=900,
                 log=self.log, label="amass-passive", retries=0)
             out_files.append(f)
         # crt.sh certificate transparency (pasif, 3. taraf kaynak)
@@ -1635,7 +1640,7 @@ class WebPhase:
                                 tool="subzy")
             ctx.artifact("web", "takeover", of, ctx.host)
         elif tool_exists("nuclei"):
-            run(f"nuclei -l {hostfile} -t takeovers/ -silent -o {of}",
+            run(f"nuclei -l {hostfile} -tags takeover -silent -o {of}",
                 timeout=1200, log=self.log, label="nuclei-takeover", retries=0)
             for ln in read_text(of).splitlines():
                 if ln.strip():

@@ -351,7 +351,7 @@ class AmassAdapter(ToolAdapter):
     version_flag = "-version"
 
     def build_argv(self, target="", out_file=None, passive=True, **kw) -> list:
-        argv = ["amass", "enum", "-d", str(target), "-silent"]
+        argv = ["amass", "enum", "-nocolor", "-d", str(target)]  # -silent yok (geçersiz)
         if passive:
             argv.append("-passive")
         if out_file:
