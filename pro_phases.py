@@ -28,7 +28,8 @@ from pro_core import (
 )
 from pro_auth import AuthManager
 from pro_authz import run_authz_tests
-from pro_adapter import ZapAdapter, ArjunAdapter, SchemathesisAdapter, SqlmapAdapter
+from pro_adapter import (ZapAdapter, ArjunAdapter, SchemathesisAdapter, SqlmapAdapter,
+                         DalfoxAdapter)
 from pro_inventory import AssetInventory
 from pro_orchestrator import RunTracker
 
@@ -182,17 +183,22 @@ class NetworkPhase:
             services, cves = deep
         else:
             services = [{"port": p, "proto": "tcp",
-                         "service": WELL_KNOWN.get(p, "unknown"), "version": ""}
+                         "service": WELL_KNOWN.get(p, "unknown"), "version": "", "uncertain": True}
                         for p in ports]
             cves = []
         ctx.state["open_ports"] = services
 
         # Açık port bulgusu (envanter) — bilgi amaçlı tek özet
+        n_uncertain = sum(1 for s in services if s.get("uncertain"))
+        unc_note = (f"  [{n_uncertain} portun servis/sürümü BELİRSİZ "
+                    f"(tcpwrapped/unknown/sürümsüz) — CVE eşlemesi güvenilmez]"
+                    if n_uncertain else "")
         ctx.finding(title=f"{len(ports)} açık TCP portu tespit edildi", severity="info",
                     phase="network", category="ports", target=ip,
                     description="Açık portlar: " + ", ".join(
-                        f"{s['port']}/{s['proto']} {s['service']}".strip()
-                        for s in services[:40]),
+                        f"{s['port']}/{s['proto']} {s['service']}"
+                        + ("(?)" if s.get("uncertain") else "")
+                        for s in services[:40]) + unc_note,
                     tool="nmap/naabu")
 
         # NSE CVE bulguları
@@ -384,7 +390,7 @@ class NetworkPhase:
         if not tool_exists("nmap") or not ports:
             # nmap yoksa port numarasından servis tahmini
             return ([{"port": p, "proto": "tcp",
-                      "service": WELL_KNOWN.get(p, "unknown"), "version": ""}
+                      "service": WELL_KNOWN.get(p, "unknown"), "version": "", "uncertain": True}
                      for p in ports], [])
         timing = cfg_get(self.cfg, "settings", "nmap_timing", default="T4")
         base_flags = cfg_get(self.cfg, "tools", "nmap_tcp_flags", default="-sV -sC -O")
@@ -411,14 +417,21 @@ class NetworkPhase:
             m = port_re.match(strip_ansi(ln).rstrip())
             if not m or "open" not in m.group(3).lower():
                 continue
+            svc = (m.group(4) or "").strip().lower()
+            ver = (m.group(5) or "").strip()
+            # -sV KESİNLİK işareti (PRD §3.1): sürüm yok / tcpwrapped / unknown /
+            # filtered → belirsiz. CVE/exploit eşlemesi bu portlarda güvenilmez.
+            uncertain = (not ver or svc in ("unknown", "tcpwrapped", "filtered")
+                         or "?" in svc)
             services.append({"port": m.group(1), "proto": m.group(2),
-                             "service": (m.group(4) or "").strip().lower(),
-                             "version": (m.group(5) or "").strip()})
+                             "service": svc, "version": ver, "uncertain": uncertain})
             seen.add(m.group(1))
         for p in ports:
             if p not in seen:
+                # yalnız naabu/masscan buldu, nmap -sV doğrulamadı → belirsiz
                 services.append({"port": p, "proto": "tcp",
-                                 "service": WELL_KNOWN.get(p, "unknown"), "version": ""})
+                                 "service": WELL_KNOWN.get(p, "unknown"),
+                                 "version": "", "uncertain": True})
         return services
 
     def _parse_cves(self, nmap_txt, services) -> list:
@@ -1282,6 +1295,29 @@ class WebPhase:
                                 tool="sqlmap", status="CONFIRMED", confidence="high",
                                 cwe="CWE-89")
                     ctx.artifact("web", "sqlmap", of, u)
+        else:
+            sub("sqlmap yok — SQLi aktif testi atlandı")
+
+        # Aktif XSS — dalfox (GİRİŞKEN). Daha önce tanımlıydı ama bağlı değildi.
+        dx = DalfoxAdapter()
+        if dx.probe_available():
+            for u in param_urls[:5]:
+                of = ctx.d("02_web", f"dalfox_{safe_name(u)}.json")
+                res = dx.run(target=u, out_file=of, timeout=600, log=self.log,
+                             label="dalfox", profile=ctx.profile, store=ctx.store,
+                             phase="web", check="XSS tespiti")
+                txt = read_text(of)
+                if res["state"] == "COMPLETED" and re.search(
+                        r'"type"\s*:\s*"V"|\[POC\]|triggered|verified', txt, re.I):
+                    ctx.finding(title="Cross-Site Scripting (dalfox doğruladı)",
+                                severity="high", phase="web",
+                                category="input-validation", target=u,
+                                evidence=_grep(txt, "POC", limit=6) or txt[:300],
+                                tool="dalfox", status="CONFIRMED", confidence="high",
+                                cwe="CWE-79")
+                    ctx.artifact("web", "dalfox", of, u)
+        else:
+            sub("dalfox yok — XSS aktif testi atlandı")
 
     # ── Header + CORS + WAF ────────────────────────────────────────────────
     def _headers_cors(self, alive):
@@ -1520,24 +1556,63 @@ class WebPhase:
             "JWT": r"eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}",
         }
         hits = []
-        for u in js[:60]:
+        js_dir = ctx.d("02_web", "js_files", "_.txt").parent  # indirilen JS'ler
+        for i, u in enumerate(js[:60]):
             r = http_fetch(u, self.cfg, timeout=10)
             if not r.get("ok"):
                 continue
             body = r.get("body_snip", "")
+            # trufflehog için diske yaz (dosya-sistemi taraması)
+            try:
+                (js_dir / f"{i}_{safe_name(u)[:60]}.js").write_text(
+                    body, encoding="utf-8", errors="replace")
+            except Exception:
+                pass
             for name, pat in patterns.items():
                 for m in re.finditer(pat, body):
                     hits.append((name, u, m.group(0)[:60]))
         if hits:
             of = ctx.d("02_web", "js_secrets.txt")
             of.write_text("\n".join(f"{n}\t{u}\t{v}" for n, u, v in hits), encoding="utf-8")
-            ctx.artifact("web", "JS secrets", of, ctx.host)
+            ctx.artifact("web", "JS secrets (regex)", of, ctx.host)
             for name, u, val in hits[:40]:
                 ctx.finding(title=f"JS içinde olası sır: {name}", severity="high",
                             phase="web", category="exposure", target=u,
-                            evidence=val, tool="js-secret-scan",
+                            evidence=val, tool="js-secret-scan", confidence="medium",
                             description="JavaScript dosyasında sabit kodlanmış gizli "
                             "anahtar/token bulundu — doğrulayın ve döndürün (rotate).")
+
+        # trufflehog ile derin secret doğrulaması (kuruluysa — artık bağlı)
+        if tool_exists("trufflehog") and any(js_dir.glob("*.js")):
+            tf = ctx.d("02_web", "trufflehog.json")
+            run(f"trufflehog filesystem {js_dir} --json --no-update",
+                out_file=tf, timeout=600, log=self.log, label="trufflehog", retries=0)
+            seen = set()
+            for ln in read_text(tf).splitlines():
+                try:
+                    rec = json.loads(ln)
+                except Exception:
+                    continue
+                det = rec.get("DetectorName") or rec.get("DetectorType") or "secret"
+                raw = (rec.get("Raw") or "")[:40]
+                verified = rec.get("Verified", False)
+                key = (det, raw)
+                if key in seen:
+                    continue
+                seen.add(key)
+                ctx.finding(
+                    title=f"Doğrulanmış sır (trufflehog): {det}" if verified
+                          else f"Olası sır (trufflehog): {det}",
+                    severity="critical" if verified else "high",
+                    phase="web", category="exposure", target=ctx.host,
+                    evidence=f"detector={det} verified={verified}",
+                    tool="trufflehog",
+                    status="CONFIRMED" if verified else "POTENTIAL",
+                    confidence="high" if verified else "medium",
+                    description="JS dosyalarında trufflehog ile sır tespit edildi "
+                    + ("ve CANLI doğrulandı — derhal döndürün." if verified
+                       else "(doğrulanmadı — kontrol edin)."))
+            ctx.artifact("web", "trufflehog", tf, ctx.host)
 
     # ── Subdomain takeover ─────────────────────────────────────────────────
     def _takeover(self, hosts):

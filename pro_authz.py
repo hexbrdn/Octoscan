@@ -74,22 +74,35 @@ def _similar(a: dict, b: dict, thr: float = 0.85) -> bool:
 
 def classify_access(ra: dict, rb: dict, ran: dict) -> list:
     """Saf karar fonksiyonu (test edilebilir): sahip A, diğer B, anonim yanıtlarından
-    olası yetki bulgularını döndürür. [{category,severity,title,why}]"""
+    olası yetki bulgularını döndürür. [{category,severity,title,why}]
+
+    FP azaltma (düzeltildi): Kaynak zaten ANONİM erişilebiliyorsa bu PUBLIC/paylaşılan
+    bir kaynaktır → B'nin erişmesi IDOR DEĞİLDİR (yalnız 'kimlik doğrulama eksik' olarak
+    raporlanır). IDOR yalnızca kaynak gerçekten KORUNUYORKEN (anon reddedilmiş) başka bir
+    kullanıcı erişebiliyorsa işaretlenir."""
     findings = []
     if not _accessible(ra):
         return findings  # A erişemiyorsa baseline yok → sonuçsuz
-    if ran is not None and _accessible(ran) and _similar(ra, ran):
+
+    anon_ok = ran is not None and _accessible(ran) and _similar(ra, ran)
+    if anon_ok:
         findings.append({
             "category": "auth", "severity": "high",
             "title": "Kimlik doğrulama eksik — kaynak anonim erişilebilir",
             "why": "Kimlikli kullanıcının gördüğü kaynağa anonim istek de 200 + "
-                   "benzer içerik döndürdü."})
+                   "benzer içerik döndürdü (kaynak public/paylaşılan)."})
+
     if rb is not None and _accessible(rb) and _similar(ra, rb):
-        findings.append({
-            "category": "authorization", "severity": "high",
-            "title": "Yatay yetki ihlali olası (IDOR/BOLA)",
-            "why": "A kullanıcısının kaynağına B kullanıcısı da 200 + benzer içerik "
-                   "ile erişti."})
+        if anon_ok:
+            # Kaynak zaten herkese açık → B'nin erişmesi IDOR değil; tekrar bulgu üretme
+            pass
+        else:
+            # Kaynak KORUNUYOR (anon reddedildi) ama BAŞKA kullanıcı erişebildi → gerçek IDOR sinyali
+            findings.append({
+                "category": "authorization", "severity": "high",
+                "title": "Yatay yetki ihlali olası (IDOR/BOLA)",
+                "why": "Kaynak anonim erişime KAPALI, fakat farklı kullanıcı (B) 200 + "
+                       "benzer içerikle erişti — erişim denetimi atlanmış olabilir."})
     return findings
 
 
@@ -126,7 +139,8 @@ def run_authz_tests(ctx, urls, sessions, anon, max_urls=120) -> int:
                     tool="authz-compare", status="POTENTIAL", confidence="low",
                     manual_review_required=True)
                 added += 1
-            ran = None  # anon bulgusunu URL başına 1 kez üret
+            # NOT: ran'ı sıfırlamıyoruz — IDOR FP elemesi (anon-kapalı şartı) her
+            # kullanıcı için gerekli. Tekrarlı anon bulguları store'da dedup olur.
 
     # ── BFLA: düşük rollü kullanıcı admin yolu alabiliyor mu? ────────────────
     admin_urls = [u for u in urls if _ADMIN_PATH.search(u)][:max_urls]

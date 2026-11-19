@@ -39,6 +39,26 @@ def test_classify_broken_auth_anon():
     assert any(f["category"] == "auth" for f in out)
 
 
+def test_classify_public_resource_no_idor_fp():
+    # A, B ve anon hepsi 200 + benzer → PUBLIC kaynak. IDOR DEĞİL, yalnız 'missing auth'.
+    ra = _r(200, "public ürün sayfası " * 40)
+    rb = _r(200, "public ürün sayfası " * 40)
+    ran = _r(200, "public ürün sayfası " * 40)
+    out = classify_access(ra, rb, ran)
+    cats = [f["category"] for f in out]
+    assert "auth" in cats            # anon erişiyor → kimlik doğrulama eksik
+    assert "authorization" not in cats   # ama IDOR DEĞİL (FP elendi)
+
+
+def test_classify_idor_only_when_protected():
+    # Kaynak anon'a KAPALI (403) ama B erişebiliyor → gerçek IDOR
+    ra = _r(200, "A'nın özel faturası " * 40)
+    rb = _r(200, "A'nın özel faturası " * 40)
+    ran = _r(403, "Forbidden")
+    out = classify_access(ra, rb, ran)
+    assert any(f["category"] == "authorization" for f in out)
+
+
 def test_classify_properly_protected_no_finding():
     # B ve anon reddediliyor → bulgu YOK (doğru yetkilendirme)
     ra = _r(200, "veri " * 50)
